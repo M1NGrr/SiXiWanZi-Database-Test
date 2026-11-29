@@ -275,6 +275,8 @@ def list_targets(
     mode: str,
     bvid: Optional[str] = None,
     page: Optional[int] = None,
+    up_name: Optional[str] = None,
+    year: Optional[str] = None,
     limit: int = 0,
     force: bool = False,
     shard_index: int = 0,
@@ -288,6 +290,10 @@ def list_targets(
         if key in seen:
             return
         if not force and str(row.get("subtitle_lan") or "") == QWEN3_LAN_TAG:
+            return
+        if up_name and str(row.get("up_name") or "") != up_name.strip():
+            return
+        if year and not str(row.get("pub_date") or "").startswith(year.strip()):
             return
         seen.add(key)
         item = dict(row)
@@ -344,6 +350,21 @@ def list_targets(
                 for r in rows:
                     reason = "no_subtitle" if r["subtitle_status"] == "no_subtitle" else "ingest_quality_flagged"
                     _add(dict(r), "QF", reason)
+            if mode == "ai-zh":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM videos
+                     WHERE subtitle_status = 'ok'
+                       AND subtitle_lan = 'ai-zh'
+                       AND duration_sec >= 15
+                     ORDER BY pub_ts DESC, bvid DESC, page ASC
+                    """
+                ).fetchall()
+                for r in rows:
+                    meta_raw = str(r["extra_meta"] or "")
+                    if not force and '"qwen3_keep_ai_zh": true' in meta_raw:
+                        continue
+                    _add(dict(r), "AI", "stock_ai_zh")
 
     if shard_total > 1:
         targets = [t for i, t in enumerate(targets) if (i % shard_total) == shard_index]
@@ -488,7 +509,7 @@ def transcribe_chunks_qwen3(
                     continue
                 if txt:
                     valid_items.append((chunk_meta, txt, _pick_align_lang(getattr(res, "language", None))))
-            if torch.cuda.is_available() and torch.cuda.memory_reserved() > 13.5 * (1024 ** 3):
+            if torch.cuda.is_available() and torch.cuda.memory_reserved() > 14.5 * (1024 ** 3):
                 torch.cuda.empty_cache()
 
         # 阶段 1.5：仅对幻觉/热词泄露块做一次性无热词批处理重试
@@ -507,7 +528,7 @@ def transcribe_chunks_qwen3(
                     if not txt2 or _has_context_leak_or_hallucination(txt2):
                         continue
                     valid_items.append((chunk_meta, txt2, _pick_align_lang(getattr(res2, "language", None))))
-            if torch.cuda.is_available() and torch.cuda.memory_reserved() > 13.5 * (1024 ** 3):
+            if torch.cuda.is_available() and torch.cuda.memory_reserved() > 14.5 * (1024 ** 3):
                 torch.cuda.empty_cache()
 
         # 阶段 2：对全部已清洗有效文本做 token 预算分桶 ForcedAligner 对齐
@@ -645,6 +666,8 @@ def run_backfill(
     mode: str,
     bvid: Optional[str],
     page: Optional[int],
+    up_name: Optional[str] = None,
+    year: Optional[str] = None,
     limit: int,
     batch_size: int,
     max_batch_sec: float,
@@ -686,6 +709,8 @@ def run_backfill(
         mode=mode,
         bvid=bvid,
         page=page,
+        up_name=up_name,
+        year=year,
         limit=limit,
         force=force,
         shard_index=shard_index,
@@ -863,11 +888,24 @@ def run_backfill(
                 except Exception:
                     pass
 
-            if old_lan == "ai-zh" and old_lines >= 80 and len(sub_rows) < int(old_lines * 0.6):
+            if old_lan == "ai-zh" and old_lines >= 80 and len(sub_rows) < int(old_lines * 0.42):
                 kept_existing += 1
+                try:
+                    meta_obj = json.loads(str(item.get("extra_meta") or "{}"))
+                    if not isinstance(meta_obj, dict):
+                        meta_obj = {}
+                except Exception:
+                    meta_obj = {}
+                meta_obj["qwen3_keep_ai_zh"] = True
+                meta_obj["qwen3_keep_reason"] = f"lines_{len(sub_rows)}_vs_{old_lines}"
+                with db.session() as conn:
+                    conn.execute(
+                        "UPDATE videos SET extra_meta = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE bvid = ? AND page = ?",
+                        (json.dumps(meta_obj, ensure_ascii=False), b, p),
+                    )
                 emit(
                     f"[{idx}/{len(filtered_targets)}] [KEEP_AI_ZH] {up} {b} P{p} "
-                    f"(old={old_lines}, qwen3={len(sub_rows)}，保留原字幕 | gpu={st['infer_sec']}s)"
+                    f"(old={old_lines}, qwen3={len(sub_rows)}，保留原字幕并打标跳过 | gpu={st['infer_sec']}s)"
                 )
                 continue
 
@@ -945,16 +983,18 @@ def run_backfill(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Qwen3-ASR-1.7B + Silero VAD + ForcedAligner 高速分片校正引擎")
-    parser.add_argument("--mode", choices=("p0", "p1", "both", "quality-flagged"), default="p1")
+    parser.add_argument("--mode", choices=("p0", "p1", "both", "quality-flagged", "ai-zh"), default="p1")
     parser.add_argument("--bvid", help="可选：指定单个 BV 号测试/重录")
     parser.add_argument("--page", type=int, help="可选：配合 --bvid 指定单个分 P")
+    parser.add_argument("--up", help="可选：仅处理指定成员（沐霂/又一/恬豆/梨安）")
+    parser.add_argument("--year", help="可选：仅处理指定年份（如 2026）")
     parser.add_argument("--limit", type=int, default=0, help="限制处理分 P 数量，0 表示不限制")
-    parser.add_argument("--batch-size", type=int, default=32, help="GPU 推理最大批大小（短段上限）")
-    parser.add_argument("--max-batch-sec", type=float, default=280.0, help="单批次补零后音频总秒数上限（防 WDDM 显存换页）")
-    parser.add_argument("--max-align-tokens", type=int, default=3200, help="ForcedAligner 单批估算 token 上限（防 logits 显存尖峰）")
-    parser.add_argument("--prefetch", type=int, default=3, help="每个 GPU 进程的后台下载+VAD 预取线程数")
+    parser.add_argument("--batch-size", type=int, default=36, help="GPU 推理最大批大小（短段上限）")
+    parser.add_argument("--max-batch-sec", type=float, default=320.0, help="单批次补零后音频总秒数上限（防 WDDM 显存换页）")
+    parser.add_argument("--max-align-tokens", type=int, default=3400, help="ForcedAligner 单批估算 token 上限（防 logits 显存尖峰）")
+    parser.add_argument("--prefetch", type=int, default=4, help="每个 GPU 进程的后台下载+VAD 预取线程数")
     parser.add_argument("--shard-index", type=int, default=0, help="分片序号（0 开始）")
-    parser.add_argument("--shard-total", type=int, default=1, help="总分片数（24GB 挂机激进模式推荐 2，日常桌面推荐 1）")
+    parser.add_argument("--shard-total", type=int, default=1, help="总分片数（24GB Windows 桌面稳态推荐 1）")
     parser.add_argument("--force", action="store_true", help="强制覆盖已经是 asr-qwen3-1.7b 的分 P")
     parser.add_argument("--force-locked", action="store_true", help="强制覆盖含人工校对锁定的分 P（默认跳过保护）")
     parser.add_argument("--log-file", help="可选：同步追加 UTF-8 日志到指定文件路径")
@@ -964,6 +1004,8 @@ def main() -> None:
             mode=args.mode,
             bvid=args.bvid,
             page=args.page,
+            up_name=args.up,
+            year=args.year,
             limit=args.limit,
             batch_size=args.batch_size,
             max_batch_sec=args.max_batch_sec,

@@ -8,13 +8,16 @@
   - 实时 UTF-8 日志写入 data\tmp_asr\qwen3_p1_shard*.log 与 data\tmp_asr\qwen3_correction.log
 #>
 param(
-    [ValidateSet("p0", "p1", "both", "quality-flagged")]
-    [string]$Mode = "p1",
-    [int]$BatchSize = 32,
-    [double]$MaxBatchSec = 280,
-    [int]$MaxAlignTokens = 3000,
+    [ValidateSet("p0", "p1", "both", "quality-flagged", "ai-zh")]
+    [string]$Mode = "ai-zh",
+    [int]$BatchSize = 36,
+    [double]$MaxBatchSec = 320,
+    [int]$MaxAlignTokens = 3400,
     [int]$Shards = 1,
-    [int]$Prefetch = 4
+    [int]$Prefetch = 4,
+    [int]$Limit = 0,
+    [string]$Up = "",
+    [string]$Year = ""
 )
 
 $ErrorActionPreference = "Continue"
@@ -38,8 +41,13 @@ $QwenPy = Join-Path $Root ".venv-qwen-asr\Scripts\python.exe"
 $MainPy = Join-Path $Root ".venv\Scripts\python.exe"
 
 function Invoke-QwenSharded([string]$RunMode) {
+    $extra = @()
+    if ($Limit -gt 0) { $extra += @("--limit", "$Limit") }
+    if ($Up) { $extra += @("--up", $Up) }
+    if ($Year) { $extra += @("--year", $Year) }
+
     if ($Shards -le 1) {
-        & $QwenPy scripts\qwen3_backfill.py --mode $RunMode --batch-size $BatchSize --max-batch-sec $MaxBatchSec --max-align-tokens $MaxAlignTokens --prefetch $Prefetch --log-file $MainLog
+        & $QwenPy scripts\qwen3_backfill.py --mode $RunMode --batch-size $BatchSize --max-batch-sec $MaxBatchSec --max-align-tokens $MaxAlignTokens --prefetch $Prefetch --log-file $MainLog @extra
         return
     }
     Write-Log "启动 $Shards 路 GPU 并行分片 (mode=$RunMode, batch=$BatchSize, max_batch_sec=$MaxBatchSec, align_tok=$MaxAlignTokens, prefetch=$Prefetch)..."
@@ -56,7 +64,7 @@ function Invoke-QwenSharded([string]$RunMode) {
             "--shard-index", "$s",
             "--shard-total", "$Shards",
             "--log-file", $sLog
-        )
+        ) + $extra
         $p = Start-Process -FilePath $QwenPy -ArgumentList $argList -WorkingDirectory $Root -NoNewWindow -PassThru
         $procs += $p
         Write-Log "  分片 S${s}/${Shards} 已启动 (PID=$($p.Id), log=$sLog)"
@@ -81,6 +89,11 @@ if (-not (Test-Path $PauseFile) -and ($Mode -eq "p1" -or $Mode -eq "both")) {
 if (-not (Test-Path $PauseFile) -and $Mode -eq "quality-flagged") {
     Write-Log "=== 质检预警/无字幕分 P Qwen3-ASR-1.7B 补录 ==="
     Invoke-QwenSharded "quality-flagged"
+}
+
+if (-not (Test-Path $PauseFile) -and $Mode -eq "ai-zh") {
+    Write-Log "=== 存量 ai-zh 全量 Qwen3-ASR-1.7B 精校升级（支持 PAUSE_QWEN3 随时暂停/断点续跑）==="
+    Invoke-QwenSharded "ai-zh"
 }
 
 if (Test-Path $PauseFile) {
