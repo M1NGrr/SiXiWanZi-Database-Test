@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
@@ -630,6 +631,8 @@ def transcribe_chunks_qwen3(
                     continue
                 if txt:
                     valid_items.append((chunk_meta, txt, _pick_align_lang(getattr(res, "language", None))))
+            if torch.cuda.is_available() and torch.cuda.memory_reserved() > 13.5 * (1024 ** 3):
+                torch.cuda.empty_cache()
 
         # 阶段 1.5：仅对幻觉/热词泄露块做一次性无热词批处理重试
         retries = len(retry_queue)
@@ -647,6 +650,8 @@ def transcribe_chunks_qwen3(
                     if not txt2 or _has_context_leak_or_hallucination(txt2):
                         continue
                     valid_items.append((chunk_meta, txt2, _pick_align_lang(getattr(res2, "language", None))))
+            if torch.cuda.is_available() and torch.cuda.memory_reserved() > 13.5 * (1024 ** 3):
+                torch.cuda.empty_cache()
 
         # 阶段 2：对全部已清洗有效文本做 token 预算分桶 ForcedAligner 对齐
         all_lines: List[Tuple[float, float, str]] = []
@@ -692,6 +697,8 @@ def transcribe_chunks_qwen3(
                             duration_sec=eff_dur,
                         )
                     )
+                if torch.cuda.is_available() and torch.cuda.memory_reserved() > 13.5 * (1024 ** 3):
+                    torch.cuda.empty_cache()
         else:
             for chunk_meta, txt, _ in valid_items:
                 c_start, c_end, _ = chunk_meta
@@ -709,6 +716,7 @@ def transcribe_chunks_qwen3(
 
     torch.cuda.synchronize()
     peak_vram_gb = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0
+    peak_res_gb = round(torch.cuda.max_memory_reserved() / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0
     infer_sec = round(time.perf_counter() - t_inf0, 2)
 
     dedup: List[SubtitleRow] = []
@@ -738,6 +746,7 @@ def transcribe_chunks_qwen3(
         "rtf": round(infer_sec / max(1.0, actual_dur), 4),
         "retries": retries,
         "peak_vram_gb": peak_vram_gb,
+        "peak_res_gb": peak_res_gb,
     }
 
 
@@ -745,6 +754,13 @@ def _load_qwen3_gpu_model(batch_size: int) -> Qwen3ASRModel:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
+    # Windows WDDM 下 CUDA 超过 24GB 不会立即报错而是静默溢出到系统内存，导致 PyTorch 缓存分配器膨胀到 40GB+ 并换页/OOM；
+    # 显式限制单进程显存上限为 75%（~18.3GB）迫使分配器在触顶前触发内部 GC 复用显存块。
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.set_per_process_memory_fraction(0.75, 0)
+        except Exception:
+            pass
 
     asr_path = str(ASR_MODEL_DIR) if ASR_MODEL_DIR.exists() else "Qwen/Qwen3-ASR-1.7B"
     align_path = str(ALIGNER_MODEL_DIR) if ALIGNER_MODEL_DIR.exists() else "Qwen/Qwen3-ForcedAligner-0.6B"
@@ -984,7 +1000,11 @@ def run_backfill(
                 continue
             finally:
                 msg["chunks"] = None
-                torch.cuda.empty_cache()
+                gc.collect()
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
             if old_lan == "ai-zh" and old_lines >= 80 and len(sub_rows) < int(old_lines * 0.6):
                 kept_existing += 1
@@ -1044,7 +1064,7 @@ def run_backfill(
                 f"({old_lan or 'empty'} {old_lines} -> qwen3 {ins} 条 | "
                 f"dur={dur}s, speech={st['speech_sec']}s, chunks={st['chunks']}, "
                 f"prep={msg['prep_sec']}s, gpu={st['infer_sec']}s, RTF={st['rtf']}, "
-                f"vram={st.get('peak_vram_gb', 0)}G, retry={st['retries']}) | {str(item.get('title') or '')[:20]}"
+                f"vram={st.get('peak_vram_gb', 0)}/{st.get('peak_res_gb', 0)}G, retry={st['retries']}) | {str(item.get('title') or '')[:20]}"
             )
 
             if PAUSE_SENTINEL.exists():

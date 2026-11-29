@@ -10,16 +10,16 @@
 param(
     [ValidateSet("p0", "p1", "both", "quality-flagged")]
     [string]$Mode = "p1",
-    [int]$BatchSize = 24,
-    [double]$MaxBatchSec = 180,
-    [int]$MaxAlignTokens = 2400,
-    [int]$Shards = 2,
-    [int]$Prefetch = 3
+    [int]$BatchSize = 32,
+    [double]$MaxBatchSec = 280,
+    [int]$MaxAlignTokens = 3000,
+    [int]$Shards = 1,
+    [int]$Prefetch = 4
 )
 
 $ErrorActionPreference = "Continue"
 $env:PYTHONIOENCODING = "utf-8"
-$env:PYTORCH_CUDA_ALLOC_CONF = "max_split_size_mb:128"
+$env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
