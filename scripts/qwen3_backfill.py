@@ -39,6 +39,11 @@ from sixiwanzi_corpus.bilibili_client import BilibiliClient
 from sixiwanzi_corpus.cleaner import clean_subtitle_text, is_noise_line, normalize_timestamp
 from sixiwanzi_corpus.config import AppConfig, load_config
 from sixiwanzi_corpus.db import CorpusDB, SubtitleRow, VideoRecord
+from sixiwanzi_corpus.qwen_segmenter import (
+    align_sentences_to_timestamps,
+    normalize_qwen_text as _normalize_qwen_text,
+    split_sentences_clean as _split_sentences_clean,
+)
 
 ASR_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "Qwen3-ASR-1.7B"
 ALIGNER_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "Qwen3-ForcedAligner-0.6B"
@@ -139,14 +144,15 @@ def _load_wav_16k(path: Path) -> Tuple[np.ndarray, int]:
 
 
 def _split_long_span_at_energy_dip(
-    arr: np.ndarray, sr: int, start_i: int, end_i: int, max_sec: float = 26.0
+    arr: np.ndarray, sr: int, start_i: int, end_i: int, max_sec: float = 25.0
 ) -> List[Tuple[int, int]]:
+    """向量化查找 >=240ms 连续低能量静音/换气谷底，减少 25s 长段边界拦腰截断词语."""
     max_n = int(max_sec * sr)
     min_n = int(14.0 * sr)
     out: List[Tuple[int, int]] = []
     cur = start_i
-    win = int(0.2 * sr)
-    hop = int(0.1 * sr)
+    win = int(0.24 * sr)  # 240ms 连续低能量停顿窗
+    hop = int(0.02 * sr)  # 20ms 步进
     while end_i - cur > max_n:
         search_l = cur + min_n
         search_r = min(end_i - int(2.0 * sr), cur + max_n)
@@ -154,15 +160,15 @@ def _split_long_span_at_energy_dip(
             cut = cur + max_n
         else:
             seg = arr[search_l:search_r]
-            best_pos = search_l + (search_r - search_l) // 2
-            best_e = float("inf")
-            for off in range(0, len(seg) - win, hop):
-                w = seg[off : off + win]
-                e = float(np.mean(w * w))
-                if e < best_e:
-                    best_e = e
-                    best_pos = search_l + off + win // 2
-            cut = best_pos
+            sq = seg.astype(np.float64) * seg.astype(np.float64)
+            csum = np.concatenate(([0.0], np.cumsum(sq)))
+            starts = np.arange(0, len(seg) - win, hop)
+            if len(starts) == 0:
+                cut = search_l + (search_r - search_l) // 2
+            else:
+                win_energy = (csum[starts + win] - csum[starts]) / float(win)
+                best_idx = int(np.argmin(win_energy))
+                cut = search_l + int(starts[best_idx]) + win // 2
         out.append((cur, cut))
         cur = cut
     if end_i > cur:
@@ -261,155 +267,6 @@ def _has_context_leak_or_hallucination(text: str) -> bool:
     if _REPEAT_CHAR_RE.search(text) or _REPEAT_PHRASE_RE.search(text):
         return True
     return False
-
-
-def _normalize_qwen_text(text: str) -> str:
-    s = zhconv.convert(str(text or "").strip(), "zh-cn")
-    s = _SPACED_UPPER_RE.sub(lambda m: m.group(0).replace(" ", ""), s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
-
-
-def _split_sentences_clean(text: str, max_chars: int = 24) -> List[str]:
-    s = text.strip()
-    if not s:
-        return []
-    stage1 = [p.strip() for p in re.split(r"(?<=[。！？!?])", s) if p.strip()]
-    stage2: List[str] = []
-    for piece in stage1:
-        if len(piece) <= max_chars:
-            stage2.append(piece)
-        else:
-            sub = [p.strip() for p in re.split(r"(?<=[，,、；;：:…])", piece) if p.strip()]
-            buf = ""
-            for p in sub:
-                if not buf:
-                    buf = p
-                elif len(buf) + len(p) <= max_chars:
-                    buf += p
-                else:
-                    stage2.append(buf)
-                    buf = p
-            if buf:
-                stage2.append(buf)
-
-    final: List[str] = []
-    for piece in stage2:
-        rem = piece
-        while len(rem) > max_chars + 4:
-            cut = -1
-            for m in _CLAUSE_HINT_RE.finditer(rem):
-                pos = m.start()
-                if 10 <= pos <= max_chars:
-                    cut = pos
-                elif pos > max_chars:
-                    break
-            if cut < 0:
-                sp = rem.rfind(" ", 10, max_chars + 1)
-                if sp >= 10:
-                    cut = sp
-            if cut < 0:
-                cut = min(len(rem), max_chars)
-                while (
-                    cut < len(rem)
-                    and cut < max_chars + 5
-                    and rem[cut - 1].isascii()
-                    and rem[cut - 1].isalnum()
-                    and rem[cut].isascii()
-                    and rem[cut].isalnum()
-                ):
-                    cut += 1
-            head = rem[:cut].strip()
-            if head:
-                final.append(head)
-            rem = rem[cut:].strip()
-        if rem:
-            final.append(rem)
-    return final
-
-
-def align_sentences_to_timestamps(
-    raw_text: str,
-    ts_obj: Any,
-    chunk_start: float,
-    chunk_end: float,
-    *,
-    up_name: str,
-    pub_date: str,
-    duration_sec: float,
-) -> List[Tuple[float, float, str]]:
-    norm_text = _normalize_qwen_text(raw_text)
-    if not norm_text:
-        return []
-    sentences = _split_sentences_clean(norm_text, max_chars=24)
-    if not sentences:
-        return []
-
-    ts_items = getattr(ts_obj, "items", ts_obj) if ts_obj else []
-    char_spans: List[Tuple[str, float, float]] = []
-    for it in ts_items or []:
-        t_str = _NON_WORD_RE.sub("", zhconv.convert(str(getattr(it, "text", "") or ""), "zh-cn")).lower()
-        if not t_str:
-            continue
-        st = float(getattr(it, "start_time", 0.0))
-        ed = float(getattr(it, "end_time", st))
-        if len(t_str) == 1:
-            char_spans.append((t_str, st, ed))
-        else:
-            step = (ed - st) / len(t_str)
-            for idx, ch in enumerate(t_str):
-                char_spans.append((ch, st + idx * step, st + (idx + 1) * step))
-
-    out: List[Tuple[float, float, str]] = []
-    total_chars = sum(len(_NON_WORD_RE.sub("", s)) for s in sentences) or 1
-    chunk_dur = max(0.2, chunk_end - chunk_start)
-    cursor = 0
-    n_spans = len(char_spans)
-    prop_acc = 0
-
-    for sent in sentences:
-        cleaned = clean_subtitle_text(sent, to_simplified=True, apply_corrections=True, up_name=up_name, pub_date=pub_date)
-        if is_noise_line(cleaned, drop_music_tags=True):
-            prop_acc += len(_NON_WORD_RE.sub("", sent))
-            continue
-
-        key_chars = _NON_WORD_RE.sub("", sent).lower()
-        k_len = len(key_chars)
-        matched_s: Optional[float] = None
-        matched_e: Optional[float] = None
-
-        if k_len > 0 and cursor < n_spans:
-            temp_cur = cursor
-            hits: List[Tuple[float, float]] = []
-            for ch in key_chars:
-                found_idx = -1
-                limit_idx = min(n_spans, temp_cur + 8)
-                for j in range(temp_cur, limit_idx):
-                    if char_spans[j][0] == ch:
-                        found_idx = j
-                        break
-                if found_idx >= 0:
-                    hits.append((char_spans[found_idx][1], char_spans[found_idx][2]))
-                    temp_cur = found_idx + 1
-            if hits:
-                matched_s = chunk_start + hits[0][0]
-                matched_e = chunk_start + hits[-1][1]
-                cursor = temp_cur
-
-        if matched_s is None or matched_e is None:
-            r0 = prop_acc / total_chars
-            r1 = (prop_acc + max(1, k_len)) / total_chars
-            matched_s = chunk_start + r0 * chunk_dur
-            matched_e = chunk_start + r1 * chunk_dur
-        prop_acc += max(1, k_len)
-
-        s_sec, e_sec = normalize_timestamp(matched_s, max(matched_e, matched_s + 0.25))
-        if duration_sec > 0:
-            s_sec = min(s_sec, duration_sec)
-            e_sec = min(max(e_sec, s_sec), duration_sec)
-        out.append((s_sec, e_sec, cleaned))
-
-    return out
 
 
 def list_targets(

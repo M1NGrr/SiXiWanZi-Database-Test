@@ -1026,3 +1026,80 @@ def test_numeral_fuzzy_search_v12_rules_ingest_quality_and_multiprototype_sv(tmp
     )
     assert seq[0]["speaker_label"] == "host" and seq[0]["speaker_name"] == "沐霂"
     assert seq[1]["speaker_label"] == "external"
+
+
+def test_qwen_segmenter_five_optimizations() -> None:
+    from dataclasses import dataclass
+    from sixiwanzi_corpus.qwen_segmenter import (
+        align_sentences_to_timestamps,
+        split_sentences_clean,
+        weighted_text_len,
+    )
+
+    @dataclass
+    class _Tok:
+        text: str
+        start_time: float
+        end_time: float
+
+    # 1. 中英混合加权宽度：28 字母英文短句不应被 24 汉字上限腰斩
+    en_line = "best place you will ever be."
+    assert weighted_text_len(en_line) < 15.0
+    assert split_sentences_clean(en_line) == [en_line]
+
+    # 2. 长句弱标点均衡切分 + 清理行尾孤立逗号（避免 23+3 残尾巴）
+    long_zh = "今天下午我们玩完这局游戏，晚上还要去排练新舞蹈，记得准时来看直播。"
+    parts = split_sentences_clean(long_zh, max_chars=24)
+    assert len(parts) == 2
+    assert all(not p.endswith("，") for p in parts)
+    assert abs(len(parts[0]) - len(parts[1])) <= 8
+
+    # 3. ForcedAligner 真实语音停顿（>= 0.80s）提前切句
+    pause_text = "前半句刚说完，后半句马上来。"
+    pause_toks = [
+        _Tok("前", 0.0, 0.2), _Tok("半", 0.2, 0.4), _Tok("句", 0.4, 0.6), _Tok("刚", 0.6, 0.8),
+        _Tok("说", 0.8, 1.0), _Tok("完", 1.0, 1.2),
+        # 中间停顿 1.1s
+        _Tok("后", 2.3, 2.5), _Tok("半", 2.5, 2.7), _Tok("句", 2.7, 2.9), _Tok("马", 2.9, 3.1),
+        _Tok("上", 3.1, 3.3), _Tok("来", 3.3, 3.6),
+    ]
+    res_pause = align_sentences_to_timestamps(
+        pause_text, pause_toks, 100.0, 105.0, up_name="沐霂", pub_date="2026-11-29", duration_sec=3600.0
+    )
+    assert len(res_pause) == 2
+    assert res_pause[0][2] == "前半句刚说完" and res_pause[1][2] == "后半句马上来。"
+    assert res_pause[0][1] == pytest.approx(101.2, abs=0.05)
+    assert res_pause[1][0] == pytest.approx(102.3, abs=0.05)
+
+    # 3.1 无标点短句中间偶发卡顿/停顿（如「我发出…了吗？」）不得拦腰切碎
+    hesit_toks = [
+        _Tok("我", 0.0, 0.2), _Tok("发", 0.2, 0.4), _Tok("出", 0.4, 0.6),
+        _Tok("了", 1.8, 2.0), _Tok("吗", 2.0, 2.2),
+    ]
+    res_hesit = align_sentences_to_timestamps(
+        "我发出了吗？", hesit_toks, 100.0, 103.0, up_name="梨安", pub_date="2026-11-29", duration_sec=3600.0
+    )
+    assert len(res_hesit) == 1 and res_hesit[0][2] == "我发出了吗？"
+
+    # 4. 异常拉长时间戳去拉伸（模拟「我去！」被 ForcedAligner 首尾钉到 0.0s 与 10.2s）
+    stretch_toks = [_Tok("我", 0.0, 9.4), _Tok("去", 9.6, 10.2)]
+    res_stretch = align_sentences_to_timestamps(
+        "我去！", stretch_toks, 500.0, 511.0, up_name="恬豆", pub_date="2026-11-29", duration_sec=3600.0
+    )
+    assert len(res_stretch) == 1
+    assert res_stretch[0][2] == "我去！"
+    assert (res_stretch[0][1] - res_stretch[0][0]) <= 2.0
+
+    # 5. 相邻极短碎句合并（间隔 <= 0.35s 合并，间隔 >= 0.8s 不合并）
+    tiny_text = "卧槽！吓死我了！"
+    tiny_toks = [
+        _Tok("卧", 1.0, 1.15), _Tok("槽", 1.15, 1.3),
+        _Tok("吓", 1.45, 1.6), _Tok("死", 1.6, 1.75), _Tok("我", 1.75, 1.9), _Tok("了", 1.9, 2.05),
+    ]
+    res_tiny = align_sentences_to_timestamps(
+        tiny_text, tiny_toks, 200.0, 203.0, up_name="又一", pub_date="2026-11-29", duration_sec=3600.0
+    )
+    assert len(res_tiny) == 1
+    assert res_tiny[0][2] == "卧槽！吓死我了！"
+    assert res_tiny[0][0] == pytest.approx(201.0, abs=0.05)
+    assert res_tiny[0][1] == pytest.approx(202.05, abs=0.05)
