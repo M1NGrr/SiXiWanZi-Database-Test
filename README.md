@@ -6,6 +6,7 @@
 - **维护者**：`M1NG`
 - **本仓库地址**：https://github.com/M1NGrr/SiXiWanZi-Database-Test
 - **开源协议**：[MIT License](LICENSE)
+- **本地运维速查表**：见 [OPS_CHEATSHEET.md](OPS_CHEATSHEET.md)
 - **云端部署参考**：见 [DEPLOY.md](DEPLOY.md)
 
 ---
