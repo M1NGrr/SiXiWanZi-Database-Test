@@ -1,4 +1,4 @@
-"""B 站 AI 字幕（BCC JSON / SRT）解析、清洗与标准化模块."""
+"""字幕文本清洗、繁转简、噪声过滤与本地 SRT/JSON 解析模块."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def clean_subtitle_text(
     up_name: str | None = None,
     pub_date: str | None = None,
 ) -> str:
-    """清洗单条字幕文本：繁转简 + 去除脏字符 + 枝江专有名词自动纠错."""
+    """清洗单条字幕文本：繁转简 + 去除脏字符 + 四禧丸子专有名词自动纠错."""
     if not raw:
         return ""
     text = html.unescape(str(raw))
@@ -141,7 +141,7 @@ def clean_srt_text(
     up_name: str | None = None,
     pub_date: str | None = None,
 ) -> List[CleanedSubtitleItem]:
-    """解析并清洗标准 SRT 字幕文件（便于离线导入或未来接 Whisper ASR 补全）."""
+    """解析并清洗标准 SRT 字幕文件（便于本地离线导入）."""
     blocks = re.split(r"\r?\n\s*\r?\n", srt_content.strip())
     cleaned: List[CleanedSubtitleItem] = []
     seen: set[Tuple[float, float, str]] = set()

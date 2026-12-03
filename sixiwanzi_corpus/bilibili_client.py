@@ -1,4 +1,4 @@
-"""B 站 API 客户端：获取合集/系列回放列表、视频分 P、AI 字幕与官方二维码登录."""
+"""B 站 API 客户端：获取合集/系列回放列表、视频分 P、纯音频流与官方二维码登录."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -17,8 +17,6 @@ DEFAULT_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
-
-DEFAULT_LAN_PRIORITY = ("ai-zh", "zh-CN", "zh-Hans", "zh-Hant", "zh-HK", "zh-TW")
 
 
 class BilibiliAPIError(RuntimeError):
@@ -69,15 +67,6 @@ class CollectionBrief:
     collection_id: int
     name: str
     total: int
-
-
-@dataclass
-class SubtitleTrack:
-    lan: str
-    lan_doc: str
-    subtitle_url: str
-    ai_type: int = 0
-    ai_status: int = 0
 
 
 def _ts_to_iso_date(ts: int) -> str:
@@ -612,58 +601,6 @@ class BilibiliClient:
             pn += 1
 
         return results
-
-    def list_subtitle_tracks(self, bvid: str, cid: int) -> List[SubtitleTrack]:
-        """调用 /x/player/wbi/v2 获取指定分 P 的全部字幕轨（含 B 站 AI 字幕 ai-zh）."""
-        img_key, sub_key = self.get_wbi_keys()
-        signed = sign_wbi_params({"bvid": bvid, "cid": cid}, img_key, sub_key)
-        payload = self._request_json(
-            "https://api.bilibili.com/x/player/wbi/v2",
-            params=signed,
-            referer=f"https://www.bilibili.com/video/{bvid}/",
-        )
-        data = payload.get("data") or {}
-        sub_obj = data.get("subtitle") or {}
-        raw_list = sub_obj.get("subtitles") or []
-        tracks: List[SubtitleTrack] = []
-        for item in raw_list:
-            url = str(item.get("subtitle_url") or "").strip()
-            if not url:
-                continue
-            if url.startswith("//"):
-                url = "https:" + url
-            tracks.append(
-                SubtitleTrack(
-                    lan=str(item.get("lan") or ""),
-                    lan_doc=str(item.get("lan_doc") or ""),
-                    subtitle_url=url,
-                    ai_type=int(item.get("ai_type") or 0),
-                    ai_status=int(item.get("ai_status") or 0),
-                )
-            )
-        return tracks
-
-    @staticmethod
-    def pick_subtitle_track(
-        tracks: Sequence[SubtitleTrack],
-        prefer_lans: Sequence[str] = DEFAULT_LAN_PRIORITY,
-    ) -> Optional[SubtitleTrack]:
-        """按语言优先级挑选最合适的字幕轨（默认优先 ai-zh，其次人工中文字幕）."""
-        if not tracks:
-            return None
-        by_lan = {t.lan: t for t in tracks}
-        for lan in prefer_lans:
-            if lan in by_lan:
-                return by_lan[lan]
-        for t in tracks:
-            if "zh" in t.lan.lower():
-                return t
-        return tracks[0]
-
-    def fetch_subtitle_json(self, subtitle_url: str) -> Dict[str, Any]:
-        """下载 B 站字幕 CDN 上的 BCC JSON 文件."""
-        url = "https:" + subtitle_url if subtitle_url.startswith("//") else subtitle_url
-        return self._request_json(url, check_bili_code=False, send_cookies=False)
 
     def get_audio_stream_urls(self, bvid: str, cid: int) -> List[str]:
         """调用 /x/player/wbi/playurl 获取纯音频 DASH 流地址（不下载视频，省流量且极快）."""

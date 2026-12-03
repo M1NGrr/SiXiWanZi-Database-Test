@@ -10,14 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sixiwanzi_corpus.api import create_app
-from sixiwanzi_corpus.asr_backfill import (
-    _is_whisper_hallucination,
-    _sanitize_asr_text,
-    _split_text_proportionally,
-    list_no_subtitle_targets,
-    resplit_legacy_asr,
-)
-from sixiwanzi_corpus.bilibili_client import SubtitleTrack, VideoInfo, VideoPageInfo
+from sixiwanzi_corpus.bilibili_client import VideoInfo, VideoPageInfo
 from sixiwanzi_corpus.cleaner import clean_bcc_payload, clean_srt_text
 from sixiwanzi_corpus.clip_planner import plan_clip_job
 from sixiwanzi_corpus.config import load_config
@@ -193,10 +186,8 @@ def test_local_import_and_mocked_bvid_incremental_ingest(tmp_path: Path) -> None
     )
     assert (ins, dup) == (2, 0)
 
-    # 模拟 B站客户端抓取多 P 视频并验证增量跳过
+    # 模拟 B 站客户端拉取多 P 视频元信息并登记为待 Qwen3-ASR 转录状态（不再拉取 B 站 ai-zh 字幕）
     class FakeBiliClient:
-        has_sessdata = True
-
         def get_video_info(self, bvid: str) -> VideoInfo:
             return VideoInfo(
                 bvid=bvid,
@@ -214,45 +205,25 @@ def test_local_import_and_mocked_bvid_incremental_ingest(tmp_path: Path) -> None
                 ],
             )
 
-        def list_subtitle_tracks(self, bvid: str, cid: int) -> List[SubtitleTrack]:
-            if cid == 111:
-                return [
-                    SubtitleTrack(
-                        lan="ai-zh",
-                        lan_doc="中文（自动生成）",
-                        subtitle_url="https://example.com/p1.json",
-                        ai_type=1,
-                    )
-                ]
-            return []  # P2 模拟无字幕
-
-        @staticmethod
-        def pick_subtitle_track(tracks: Any, prefer_lans: Any = None) -> Any:
-            return tracks[0] if tracks else None
-
-        def fetch_subtitle_json(self, subtitle_url: str) -> Dict[str, Any]:
-            return {
-                "body": [
-                    {"from": 10.0, "to": 13.0, "content": "情人节快乐嘉心糖！"},
-                    {"from": 14.0, "to": 17.5, "content": "我们一起唱情歌吧！"},
-                ]
-            }
-
     fake = FakeBiliClient()
     s1 = ingest_bvids(db, cfg, ["BV1MOCK000001"], client=fake)  # type: ignore[arg-type]
-    assert s1.parts_ok == 1
-    assert s1.parts_no_subtitle == 1
-    assert s1.lines_inserted == 2
+    assert s1.parts_registered == 2
+    assert s1.parts_failed == 0
+    assert db.get_video("BV1MOCK000001", 1)["subtitle_status"] == "pending"
+    assert db.get_video("BV1MOCK000001", 2)["subtitle_status"] == "pending"
 
-    # 再次增量运行：整部 BV 已被 is_bvid_completed 秒级预判跳过，不重复发任何网络请求
+    # 再次增量运行：已登记为 pending 的分 P 直接跳过，不重复登记
     s2 = ingest_bvids(db, cfg, ["BV1MOCK000001"], client=fake)  # type: ignore[arg-type]
-    assert s2.parts_skipped == 1
-    assert s2.lines_inserted == 0
+    assert s2.parts_registered == 0
+    assert s2.parts_skipped == 2
 
-    # 若无字幕分 P 已被 Whisper 判定为 asr_empty，后续增量抓取不得将其重置为 no_subtitle 或重复转录
+    # 当 P1 完成 Qwen3 转录(ok) 且 P2 判定为无有效人声(asr_empty) 后，整部 BV 被秒级预判跳过
     with db.session() as conn:
         conn.execute(
-            "UPDATE videos SET subtitle_status = 'asr_empty' WHERE bvid = 'BV1MOCK000001' AND page = 2"
+            "UPDATE videos SET subtitle_status = 'ok', subtitle_lan = 'asr-qwen3-1.7b' WHERE bvid = 'BV1MOCK000001' AND page = 1"
+        )
+        conn.execute(
+            "UPDATE videos SET subtitle_status = 'asr_empty', subtitle_lan = 'asr-qwen3-1.7b' WHERE bvid = 'BV1MOCK000001' AND page = 2"
         )
     assert db.is_bvid_completed("BV1MOCK000001", allow_no_subtitle=True) is True
     assert db.is_bvid_completed("BV1MOCK000001", allow_no_subtitle=False) is True
@@ -321,154 +292,6 @@ def test_fastapi_endpoints_public_and_admin_separation(tmp_path: Path) -> None:
     plan = loc_client.post("/api/v1/admin/clips/plan", json={"subtitle_ids": [hit_id]}).json()
     assert plan["segment_count"] == 1
     assert plan["segments"][0]["subtitle_ids"] == [hit_id]
-
-
-def test_asr_backfill_helpers(tmp_path: Path) -> None:
-    db_file = tmp_path / "asr_helper.db"
-    db = CorpusDB(db_file)
-    db.init_db()
-    from sixiwanzi_corpus.db import VideoRecord
-
-    # 写入一个 3 秒碎片和一个 600 秒正常无字幕分 P
-    db.save_video_and_subtitles(
-        VideoRecord(
-            bvid="BV1SHORT0001",
-            page=1,
-            cid=1,
-            up_name="心宜",
-            pub_date="2026-01-01",
-            duration_sec=3,
-            subtitle_status="no_subtitle",
-        ),
-        [],
-    )
-    db.save_video_and_subtitles(
-        VideoRecord(
-            bvid="BV1LONG00001",
-            page=1,
-            cid=2,
-            up_name="心宜",
-            pub_date="2026-01-02",
-            duration_sec=600,
-            subtitle_status="no_subtitle",
-        ),
-        [],
-    )
-    targets = list_no_subtitle_targets(db, min_duration=15, limit=10)
-    assert [t["bvid"] for t in targets] == ["BV1LONG00001"]
-    assert _is_whisper_hallucination("以下是B站虚拟偶像嘉然") is True
-    assert _is_whisper_hallucination("今天晚上吃什么呀") is False
-
-    # 校验 ASR 异常标点清洗与多级断句切分
-    assert _sanitize_asr_text("我们去玩吧﹐然后回家﹒") == "我们去玩吧，然后回家。"
-    long_text = (
-        "今天晚上大家一起来枝江看直播吧，我觉得这个新衣服真的特别好看，"
-        "而且背景音乐也非常带感，你们觉得呢？如果喜欢的话记得点个关注呀！"
-    )
-    pieces = _split_text_proportionally(10.0, 40.0, long_text, max_chars=22)
-    assert len(pieces) >= 4
-    assert all(len(text) <= 28 for _, _, text in pieces)
-    assert pieces[0][0] == pytest.approx(10.0, abs=0.05)
-    assert pieces[-1][1] == pytest.approx(40.0, abs=0.05)
-    for i in range(len(pieces) - 1):
-        assert pieces[i][0] <= pieces[i][1] <= pieces[i + 1][0] + 0.01
-
-    # 无标点超长连续口语也必须强制软切分
-    unpunct = "其实我今天本来是想早点起床准备直播的但是闹钟响了之后我又赖床了半个小时结果差点迟到"
-    pieces_u = _split_text_proportionally(0.0, 20.0, unpunct, max_chars=22)
-    assert len(pieces_u) >= 2
-    assert all(len(text) <= 28 for _, _, text in pieces_u)
-
-    # 校验 resplit_legacy_asr 仅重切旧版 ASR 且保留 asr-large-v3-turbo 标记供 GPU 重录识别
-    from sixiwanzi_corpus.db import SubtitleRow
-
-    db.save_video_and_subtitles(
-        VideoRecord(
-            bvid="BV1LEGACY001",
-            page=1,
-            cid=3,
-            up_name="嘉然",
-            pub_date="2026-01-03",
-            duration_sec=120,
-            subtitle_status="ok",
-            subtitle_lan="asr-large-v3-turbo",
-        ),
-        [
-            SubtitleRow(
-                up_name="嘉然",
-                bvid="BV1LEGACY001",
-                page=1,
-                pub_date="2026-01-03",
-                start_sec=0.0,
-                end_sec=30.0,
-                content=long_text,
-                source="asr-large-v3-turbo",
-            )
-        ],
-    )
-    db.save_video_and_subtitles(
-        VideoRecord(
-            bvid="BV1NEWASR001",
-            page=1,
-            cid=4,
-            up_name="嘉然",
-            pub_date="2026-01-04",
-            duration_sec=120,
-            subtitle_status="ok",
-            subtitle_lan="asr-v2-large-v3-turbo",
-        ),
-        [
-            SubtitleRow(
-                up_name="嘉然",
-                bvid="BV1NEWASR001",
-                page=1,
-                pub_date="2026-01-04",
-                start_sec=0.0,
-                end_sec=3.0,
-                content="短句无需重切",
-                source="asr-v2-large-v3-turbo",
-            )
-        ],
-    )
-    db.save_video_and_subtitles(
-        VideoRecord(
-            bvid="BV1OFFICIAL1",
-            page=1,
-            cid=5,
-            up_name="嘉然",
-            pub_date="2026-01-05",
-            duration_sec=120,
-            subtitle_status="ok",
-            subtitle_lan="ai-zh",
-        ),
-        [
-            SubtitleRow(
-                up_name="嘉然",
-                bvid="BV1OFFICIAL1",
-                page=1,
-                pub_date="2026-01-05",
-                start_sec=0.0,
-                end_sec=3.0,
-                content="官方字幕不动",
-                source="ai-zh",
-            )
-        ],
-    )
-
-    res = resplit_legacy_asr(db, max_chars=22, dry_run=False)
-    assert res["parts_modified"] == 1
-    assert res["rows_after"] > res["rows_before"]
-
-    with db.connect() as conn:
-        vrow = conn.execute(
-            "SELECT subtitle_lan, line_count FROM videos WHERE bvid='BV1LEGACY001' AND page=1"
-        ).fetchone()
-        assert vrow["subtitle_lan"] == "asr-large-v3-turbo"
-        assert vrow["line_count"] >= 4
-
-    # 校验 --retranscribe-legacy-asr 目标筛选只选中旧版 asr-large-v3-turbo，跳过 v2 与官方字幕
-    legacy_targets = list_no_subtitle_targets(db, min_duration=15, limit=10, retranscribe_legacy_asr=True)
-    assert [t["bvid"] for t in legacy_targets] == ["BV1LEGACY001"]
 
 
 def test_domain_normalization_and_fuzzy_search(tmp_path: Path) -> None:

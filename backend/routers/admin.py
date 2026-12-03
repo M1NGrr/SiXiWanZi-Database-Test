@@ -196,14 +196,12 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
         def _worker() -> None:
             try:
                 cfg = load_config(db_path=db.db_path)
-                total_ok = 0
-                total_lines = 0
+                total_registered = 0
                 total_skip = 0
-                total_pending_login = 0
                 total_fail = 0
 
                 if body.bvids:
-                    _append_log(f"开始按指定 BV 号抓取 ({len(body.bvids)} 个)...")
+                    _append_log(f"开始按指定 BV 号拉取回放元信息 ({len(body.bvids)} 个)...")
                     s = ingest_bvids(
                         db,
                         cfg,
@@ -211,10 +209,8 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
                         force=body.force,
                         progress_cb=_append_log,
                     )
-                    total_ok += s.parts_ok
-                    total_lines += s.lines_inserted
+                    total_registered += s.parts_registered
                     total_skip += s.parts_skipped
-                    total_pending_login += s.parts_pending_login
                     total_fail += s.parts_failed
                 else:
                     targets = (
@@ -237,15 +233,12 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
                             force=body.force,
                             progress_cb=_append_log,
                         )
-                        total_ok += s.parts_ok
-                        total_lines += s.lines_inserted
+                        total_registered += s.parts_registered
                         total_skip += s.parts_skipped
-                        total_pending_login += s.parts_pending_login
                         total_fail += s.parts_failed
 
                 summary_str = (
-                    f"成功分P {total_ok}，新增字幕 {total_lines} 条，"
-                    f"跳过 {total_skip}，待登录 {total_pending_login}，失败 {total_fail}"
+                    f"新登记待 Qwen3 转录分P {total_registered}，跳过 {total_skip}，失败 {total_fail}"
                 )
                 _append_log(f"任务结束：{summary_str}")
                 with ingest_lock:

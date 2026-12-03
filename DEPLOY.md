@@ -136,10 +136,8 @@ sudo systemctl reload caddy
 
 ```powershell
 .\.venv\Scripts\python.exe run.py ingest-up all --limit 10
-.\.venv\Scripts\python.exe run.py backfill-asr --limit 0
-.\.venv\Scripts\python.exe run.py normalize-corpus
-.\.venv\Scripts\python.exe run.py score-voiceprints --all-parts --limit 0
-.\.venv\Scripts\python.exe run.py optimize-db
+powershell -ExecutionPolicy Bypass -File scripts\run_qwen3_correction.ps1 -Mode pending
 ```
+（或直接运行 `scripts\sync_to_cloud.ps1` 自动串联元信息追新 → Qwen3 转录 → 5-Prototype 声纹 → 词表纠错 → FTS5 优化 → 增量热同步上云。）
 
 然后用 `rsync`（仅传增量块，通常几十秒）或 `scp` 替换云端 `/opt/sixiwanzi/data/sixiwanzi_subtitles.db` 并执行 `sudo systemctl restart sixiwanzi-api` 即可无缝生效。

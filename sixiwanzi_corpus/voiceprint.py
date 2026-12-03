@@ -19,6 +19,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -30,11 +31,45 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
-from .asr_backfill import register_windows_cuda_dlls
 from .bilibili_client import BilibiliClient, DEFAULT_UA
-from .cleaner import clean_bcc_payload
 from .config import AppConfig, PROJECT_ROOT
 from .db import CorpusDB
+
+_CUDA_DLLS_REGISTERED = False
+_CUDA_REG_LOCK = threading.Lock()
+
+
+def register_windows_cuda_dlls() -> List[str]:
+    """在 Windows 下自动将 pip 安装的 nvidia-cublas-cu12 / nvidia-cudnn-cu12 DLL 目录加入加载路径."""
+    global _CUDA_DLLS_REGISTERED
+    added: List[str] = []
+    with _CUDA_REG_LOCK:
+        if _CUDA_DLLS_REGISTERED or sys.platform != "win32":
+            return added
+
+        candidate_roots = [
+            Path(sys.prefix) / "Lib" / "site-packages" / "nvidia",
+            PROJECT_ROOT / ".venv" / "Lib" / "site-packages" / "nvidia",
+        ]
+        seen: set[str] = set()
+        for root in candidate_roots:
+            if not root.exists():
+                continue
+            for bin_dir in root.glob("*/bin"):
+                p_str = str(bin_dir.resolve())
+                if p_str in seen or not bin_dir.is_dir():
+                    continue
+                seen.add(p_str)
+                try:
+                    os.add_dll_directory(p_str)
+                except (AttributeError, OSError):
+                    pass
+                if p_str not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = p_str + os.pathsep + os.environ.get("PATH", "")
+                added.append(p_str)
+
+        _CUDA_DLLS_REGISTERED = True
+    return added
 
 ProgressCallback = Callable[[str], None]
 
@@ -625,7 +660,7 @@ def enroll_member_voiceprint(
         if pinfo is None:
             raise ValueError(f"{bvid} 不存在分 P {page}")
 
-        # 优先读取本地库字幕，不存在则直接拉取 B 站字幕轨
+        # 读取本地库已有字幕时间轴（需先通过 Qwen3-ASR 完成该分 P 转录）
         subs: List[Tuple[float, float]] = []
         if db.db_path.exists():
             db.init_db()
@@ -640,24 +675,11 @@ def enroll_member_voiceprint(
                 ).fetchall()
                 subs = [(float(r["start_sec"]), float(r["end_sec"])) for r in rows]
 
-        if not subs:
-            tracks = bili.list_subtitle_tracks(bvid, pinfo.cid)
-            chosen = bili.pick_subtitle_track(tracks)
-            if chosen is None:
-                raise RuntimeError(f"{bvid} P{page} 无本地字幕且无 B 站字幕轨，无法切分参考句")
-            cleaned = clean_bcc_payload(
-                bili.fetch_subtitle_json(chosen.subtitle_url),
-                up_name=resolved_up,
-                pub_date=vinfo.pub_date,
-            )
-            subs = [
-                (it.start_sec, it.end_sec)
-                for it in cleaned
-                if it.start_sec >= start_sec and it.end_sec <= end_sec
-            ]
-
         if len(subs) < 5:
-            raise RuntimeError(f"{bvid} P{page} [{start_sec:.0f}s~{end_sec:.0f}s] 有效字幕不足 5 条")
+            raise RuntimeError(
+                f"{bvid} P{page} [{start_sec:.0f}s~{end_sec:.0f}s] 本地字幕不足 5 条，"
+                "请先用 Qwen3-ASR 完成该分 P 转录"
+            )
 
         with tempfile.TemporaryDirectory(prefix="sv_enroll_") as td:
             wav_path = Path(td) / "clean.wav"

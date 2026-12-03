@@ -83,29 +83,38 @@ try {
     Write-Host "[提示] 暂未读取到同步前公网统计，继续执行同步..." -ForegroundColor Yellow
 }
 
-# ── 第 1 步：本地增量追新 + 语音补录 + 词表纠错 + 场景打标 ──
+# ── 第 1 步：本地增量登记新回放 + Qwen3-ASR 转录 + 声纹打分 + 词表纠错 ──
 if (-not $SyncOnly -and -not $SkipIngest) {
-    Write-Host "`n==> [1/4] 增量抓取 6 位成员最新直播回放 AI 字幕（每人检查最近 $EffLimit 场）..." -ForegroundColor Cyan
+    Write-Host "`n==> [1/5] 增量拉取 4 位成员最新直播回放元信息（每人检查最近 $EffLimit 场）..." -ForegroundColor Cyan
     & $Py run.py ingest-up all --limit $EffLimit
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[WARN] 抓取阶段返回非零状态（可能是 B 站 Cookie 过期，可运行 python run.py login 续期）" -ForegroundColor Yellow
     }
 
     if (-not $SkipAsr) {
-        Write-Host "`n==> [2/4] 检查无自带字幕的新分 P，调用本地 GPU faster-whisper 自动补录..." -ForegroundColor Cyan
-        & $Py run.py backfill-asr --limit 0 --batch-size 12 --workers 1 --prefetch 1
+        $QwenPy = Join-Path $Root ".venv-qwen-asr\Scripts\python.exe"
+        if (-not (Test-Path $QwenPy)) {
+            throw "未找到 Qwen3-ASR 虚拟环境 Python: $QwenPy"
+        }
+        $env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"
+        Write-Host "`n==> [2/5] 调用本地 GPU Qwen3-ASR-1.7B 转录待处理新分 P..." -ForegroundColor Cyan
+        & $QwenPy scripts\qwen3_backfill.py --mode pending
+
+        Write-Host "`n==> [3/5] 为新转录分 P 执行 5-Prototype GPU 声纹打分..." -ForegroundColor Cyan
+        & $Py run.py score-voiceprints --limit 0
     } else {
-        Write-Host "`n==> [2/4] 已按参数跳过本地 GPU 语音补录 (-SkipAsr)" -ForegroundColor DarkGray
+        Write-Host "`n==> [2-3/5] 已按参数跳过本地 Qwen3-ASR 与声纹打分 (-SkipAsr)" -ForegroundColor DarkGray
     }
 
-    Write-Host "`n==> [3/4] 执行专有名词纠错修复..." -ForegroundColor Cyan
+    Write-Host "`n==> [4/5] 执行专有名词纠错修复与 FTS5 索引优化..." -ForegroundColor Cyan
     & $Py run.py normalize-corpus
+    & $Py run.py optimize-db
 } else {
-    Write-Host "`n==> [1-3/4] 已跳过本地抓取，直接比对并同步本地与云端的差异数据..." -ForegroundColor DarkGray
+    Write-Host "`n==> [1-4/5] 已跳过本地抓取，直接比对并同步本地与云端的差异数据..." -ForegroundColor DarkGray
 }
 
 # ── 第 2 步：远程清单比对 + 生成增量补丁包（仅几百 KB ~ 几 MB） ──
-Write-Host "`n==> [4/4] 拉取云端数据清单并计算极速增量补丁..." -ForegroundColor Cyan
+Write-Host "`n==> [5/5] 拉取云端数据清单并计算极速增量补丁..." -ForegroundColor Cyan
 $ManifestFile = Join-Path $Root "data\tmp_asr\remote_manifest.json"
 $DeltaFile    = Join-Path $Root "data\tmp_asr\sixiwanzi_delta.json.gz"
 Remove-Item -Force -ErrorAction SilentlyContinue $ManifestFile, $DeltaFile

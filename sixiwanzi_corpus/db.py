@@ -161,8 +161,8 @@ class CorpusDB:
             return total > 0 and total == done
 
     def list_retry_bvids(self, include_no_subtitle: bool = False) -> List[str]:
-        """查询需要重试的 BV 号列表（pending / failed，可选包含 no_subtitle）."""
-        statuses = ["pending", "failed"]
+        """查询需要重试元信息抓取的失败 BV 号列表."""
+        statuses = ["failed"]
         if include_no_subtitle:
             statuses.append("no_subtitle")
         placeholders = ",".join("?" for _ in statuses)
@@ -178,7 +178,7 @@ class CorpusDB:
                  WHERE l.status = 'failed'
                    AND NOT EXISTS (
                        SELECT 1 FROM videos v
-                        WHERE v.bvid = l.bvid AND v.subtitle_status = 'ok'
+                        WHERE v.bvid = l.bvid AND v.subtitle_status IN ('ok', 'pending', 'asr_empty')
                    )
                 """,
                 statuses,

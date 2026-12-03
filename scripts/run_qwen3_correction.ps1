@@ -1,15 +1,15 @@
 ﻿<#
 .SYNOPSIS
-  四禧丸子语料库 Qwen3-ASR-1.7B 高性能分片回溯校正一键流水线
-  （支持双进程 GPU 分片并行 -> GPU 声纹重打分 -> 新词表全库纠错 -> FTS5 索引优化）
+  四禧丸子语料库 Qwen3-ASR-1.7B 一键转录与收口流水线
+  （Qwen3-ASR-1.7B 转录 -> 5-Prototype GPU 声纹打分 -> 专有名词纠错 -> FTS5 索引优化）
 .NOTES
-  - 支持随时优雅暂停：新建 data\tmp_asr\PAUSE_QWEN3 文件，所有分片在当前分 P 落库后即安全停止；
+  - 支持随时优雅暂停：新建 data\tmp_asr\PAUSE_QWEN3 文件，当前分 P 落库后即安全停止；
     删掉该文件后重跑本脚本自动断点续跑。
-  - 实时 UTF-8 日志写入 data\tmp_asr\qwen3_p1_shard*.log 与 data\tmp_asr\qwen3_correction.log
+  - 实时 UTF-8 日志写入 data\tmp_asr\qwen3_correction.log
 #>
 param(
-    [ValidateSet("p0", "p1", "both", "quality-flagged", "ai-zh")]
-    [string]$Mode = "ai-zh",
+    [ValidateSet("pending", "all-non-qwen")]
+    [string]$Mode = "pending",
     [int]$BatchSize = 36,
     [double]$MaxBatchSec = 320,
     [int]$MaxAlignTokens = 3400,
@@ -76,32 +76,15 @@ function Invoke-QwenSharded([string]$RunMode) {
     }
 }
 
-if ($Mode -eq "p0" -or $Mode -eq "both") {
-    Write-Log "=== 阶段 1: P0 异常/残缺分 P Qwen3-ASR-1.7B 校正 ==="
-    Invoke-QwenSharded "p0"
-}
-
-if (-not (Test-Path $PauseFile) -and ($Mode -eq "p1" -or $Mode -eq "both")) {
-    Write-Log "=== 阶段 2: P1 全部剩余 Whisper 分 P Qwen3-ASR-1.7B 高速分片升级 ==="
-    Invoke-QwenSharded "p1"
-}
-
-if (-not (Test-Path $PauseFile) -and $Mode -eq "quality-flagged") {
-    Write-Log "=== 质检预警/无字幕分 P Qwen3-ASR-1.7B 补录 ==="
-    Invoke-QwenSharded "quality-flagged"
-}
-
-if (-not (Test-Path $PauseFile) -and $Mode -eq "ai-zh") {
-    Write-Log "=== 存量 ai-zh 全量 Qwen3-ASR-1.7B 精校升级（支持 PAUSE_QWEN3 随时暂停/断点续跑）==="
-    Invoke-QwenSharded "ai-zh"
-}
+Write-Log "=== 阶段 1: Qwen3-ASR-1.7B 本地 GPU 转录 (mode=$Mode，支持 PAUSE_QWEN3 优雅暂停) ==="
+Invoke-QwenSharded $Mode
 
 if (Test-Path $PauseFile) {
     Write-Log "检测到 PAUSE_QWEN3，已优雅暂停，跳过后续声纹与索引优化。"
     exit 0
 }
 
-Write-Log "=== 收口 1/3: 为全部新校正分 P 执行 GPU 声纹重打分 ==="
+Write-Log "=== 收口 1/3: 为全部新转录分 P 执行 5-Prototype GPU 声纹打分 ==="
 $svOut = & $MainPy run.py score-voiceprints --limit 0 2>&1 | Out-String
 [System.IO.File]::AppendAllText($MainLog, $svOut + "`n", [System.Text.UTF8Encoding]::new($false))
 

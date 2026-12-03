@@ -13,7 +13,6 @@ import qrcode
 import uvicorn
 
 from .api import create_app
-from .asr_backfill import resplit_legacy_asr, run_asr_backfill
 from .bilibili_client import BilibiliClient
 from .clip_planner import plan_clip_job
 from .config import load_config, save_cookie_to_env
@@ -122,11 +121,6 @@ def cmd_seed_demo(args: argparse.Namespace) -> int:
 def cmd_ingest_bvid(args: argparse.Namespace) -> int:
     cfg = load_config(db_path=args.db, cookie=args.cookie)
     db = CorpusDB(cfg.db_path)
-    if not cfg.bilibili_cookie:
-        print(
-            "[WARN] 未检测到 BILIBILI_COOKIE / BILIBILI_SESSDATA。"
-            "B 站 AI 字幕 (ai-zh) 需要登录 Cookie，建议先运行 `python run.py login`。"
-        )
     pages = [int(p) for p in args.pages.split(",") if p.strip()] if args.pages else None
     summary = ingest_bvids(
         db,
@@ -135,7 +129,6 @@ def cmd_ingest_bvid(args: argparse.Namespace) -> int:
         up_name_override=args.up_name,
         pages_filter=pages,
         force=args.force,
-        retry_no_sub=args.retry_no_sub,
         progress_cb=lambda m: print(m, flush=True),
     )
     _print_json(summary.__dict__)
@@ -145,11 +138,6 @@ def cmd_ingest_bvid(args: argparse.Namespace) -> int:
 def cmd_ingest_up(args: argparse.Namespace) -> int:
     cfg = load_config(db_path=args.db, cookie=args.cookie)
     db = CorpusDB(cfg.db_path)
-    if not cfg.bilibili_cookie:
-        print(
-            "[WARN] 未检测到 BILIBILI_COOKIE / BILIBILI_SESSDATA。"
-            "B 站 AI 字幕 (ai-zh) 需要登录态，请先执行 `python run.py login` 或配置 .env。"
-        )
     targets = [m.up_name for m in cfg.members] if args.up.lower() == "all" else [args.up]
     eff_limit = None if args.limit == 0 else args.limit
     overall = []
@@ -157,7 +145,7 @@ def cmd_ingest_up(args: argparse.Namespace) -> int:
     try:
         for target in targets:
             print(
-                f"==> 开始拉取 UP 主 [{target}] (source={args.source}, limit={eff_limit}) ...",
+                f"==> 开始拉取 UP 主 [{target}] 直播回放列表 (source={args.source}, limit={eff_limit}) ...",
                 flush=True,
             )
             summary = ingest_from_up(
@@ -173,7 +161,6 @@ def cmd_ingest_up(args: argparse.Namespace) -> int:
                 since_date=args.since,
                 until_date=args.until,
                 force=args.force,
-                retry_no_sub=args.retry_no_sub,
                 progress_cb=lambda m: print(m, flush=True),
             )
             overall.append({"target": target, **summary.__dict__})
@@ -181,7 +168,7 @@ def cmd_ingest_up(args: argparse.Namespace) -> int:
                 has_err = True
     except KeyboardInterrupt:
         print(
-            "\n[INTERRUPTED] 收到 Ctrl+C，已入库的场次均已安全提交到 SQLite。"
+            "\n[INTERRUPTED] 收到 Ctrl+C，已登记的场次均已安全提交到 SQLite。"
             "下次直接重新运行相同命令即可秒级跳过已入库视频，继续断点续抓！"
         )
     _print_json(overall)
@@ -192,16 +179,15 @@ def cmd_retry_failed(args: argparse.Namespace) -> int:
     cfg = load_config(db_path=args.db, cookie=args.cookie)
     db = CorpusDB(cfg.db_path)
     db.init_db()
-    bvids = db.list_retry_bvids(include_no_subtitle=args.include_no_sub)
+    bvids = db.list_retry_bvids()
     if not bvids:
-        print("[OK] 当前没有需要重试的失败/待处理场次。")
+        print("[OK] 当前没有需要重试的失败场次。")
         return 0
-    print(f"==> 共发现 {len(bvids)} 个待重试 BV 号，开始补抓...", flush=True)
+    print(f"==> 共发现 {len(bvids)} 个待重试 BV 号，开始补抓元信息...", flush=True)
     summary = ingest_bvids(
         db,
         cfg,
         bvids,
-        retry_no_sub=args.include_no_sub,
         progress_cb=lambda m: print(m, flush=True),
     )
     _print_json(summary.__dict__)
@@ -223,58 +209,6 @@ def cmd_normalize_corpus(args: argparse.Namespace) -> int:
         db,
         dry_run=args.dry_run,
         batch_size=args.batch_size,
-        progress_cb=lambda m: print(m, flush=True),
-    )
-    _print_json(res)
-    return 0
-
-
-def cmd_backfill_asr(args: argparse.Namespace) -> int:
-    cfg = load_config(db_path=args.db, cookie=args.cookie)
-    db = CorpusDB(cfg.db_path)
-    eff_limit = None if args.limit == 0 else args.limit
-    try:
-        summary = run_asr_backfill(
-            db,
-            cfg,
-            bvid=args.bvid,
-            page=args.page,
-            up_name=args.up,
-            limit=eff_limit,
-            min_duration=args.min_duration,
-            max_duration=args.max_duration,
-            shortest_first=args.shortest_first,
-            force=args.force,
-            retranscribe_legacy_asr=args.retranscribe_legacy_asr,
-            model_name=args.model,
-            device=args.device,
-            compute_type=args.compute_type,
-            batch_size=args.batch_size,
-            beam_size=args.beam_size,
-            word_timestamps=not args.no_word_timestamps,
-            chunk_length=args.chunk_length,
-            workers=args.workers,
-            prefetch=args.prefetch,
-            shard_index=args.shard_index,
-            shard_total=args.shard_total,
-            use_hf_mirror=args.hf_mirror,
-            keep_audio=args.keep_audio,
-            progress_cb=lambda m: print(m, flush=True),
-        )
-        _print_json(summary.__dict__)
-        return 0 if summary.parts_failed == 0 else 1
-    except KeyboardInterrupt:
-        print("\n[INTERRUPTED] 收到 Ctrl+C，已完成转录的分 P 均已安全提交入库，下次重跑会自动跳过。")
-        return 0
-
-
-def cmd_resplit_asr(args: argparse.Namespace) -> int:
-    cfg = load_config(db_path=args.db)
-    db = CorpusDB(cfg.db_path)
-    res = resplit_legacy_asr(
-        db,
-        max_chars=args.max_chars,
-        dry_run=args.dry_run,
         progress_cb=lambda m: print(m, flush=True),
     )
     _print_json(res)
@@ -503,25 +437,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth.add_argument("--cookie", default=None, help="临时校验指定 Cookie")
     p_auth.set_defaults(func=cmd_check_auth)
 
-    p_cols = sub.add_parser("list-collections", help="查看 6 位成员 B 站空间里的合集/视频列表")
+    p_cols = sub.add_parser("list-collections", help="查看 4 位成员 B 站空间里的合集/视频列表")
     p_cols.add_argument("up", nargs="?", default="all", help="UP 简称或 all")
     p_cols.set_defaults(func=cmd_list_collections)
 
     p_demo = sub.add_parser("seed-demo", help="写入演示字幕数据（仅用于离线功能测试）")
     p_demo.set_defaults(func=cmd_seed_demo)
 
-    p_bvid = sub.add_parser("ingest-bvid", help="抓取指定 BV 号的分 P 与 B 站 AI 字幕并增量入库")
+    p_bvid = sub.add_parser("ingest-bvid", help="抓取指定 BV 号的分 P 元信息并登记为待 Qwen3 转录")
     p_bvid.add_argument("bvids", nargs="+", help="一个或多个 BV 号")
     p_bvid.add_argument("--up-name", default=None, help="手动指定归属 UP 简称")
     p_bvid.add_argument("--pages", default=None, help="仅抓取指定分 P（逗号分隔，如 1,2）")
     p_bvid.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
-    p_bvid.add_argument("--force", action="store_true", help="强制覆盖已有分 P 字幕")
-    p_bvid.add_argument("--retry-no-sub", action="store_true", help="重试此前标记为无字幕的分 P")
+    p_bvid.add_argument("--force", action="store_true", help="强制刷新分 P 元信息并重新标记待转录")
     p_bvid.set_defaults(func=cmd_ingest_bvid)
 
-    p_up = sub.add_parser("ingest-up", help="按 UP 主「直播回放」合集/列表抓取并增量入库")
-    p_up.add_argument("up", help="UP 简称（嘉然/贝拉/乃琳/向晚/心宜/思诺）、UID 或 all")
-    p_up.add_argument("--limit", type=int, default=5, help="每位 UP 最多抓取场次（默认 5，传 0 抓全量）")
+    p_up = sub.add_parser("ingest-up", help="按 UP 主「直播回放」合集/列表抓取元信息并登记待 Qwen3 转录")
+    p_up.add_argument("up", help="UP 简称（沐霂/又一/恬豆/梨安）、UID 或 all")
+    p_up.add_argument("--limit", type=int, default=5, help="每位 UP 最多检查场次（默认 5，传 0 抓全量）")
     p_up.add_argument("--source", default="auto", choices=["auto", "series", "season", "space"], help="列表来源（默认 auto 自动使用内置「直播回放」series_id）")
     p_up.add_argument("--series-id", type=int, default=None, help="手动指定 series_id")
     p_up.add_argument("--season-id", type=int, default=None, help="手动指定 season_id")
@@ -530,13 +463,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--since", default=None, help="起始发布日期 YYYY-MM-DD")
     p_up.add_argument("--until", default=None, help="截止发布日期 YYYY-MM-DD")
     p_up.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
-    p_up.add_argument("--force", action="store_true", help="强制覆盖已有字幕")
-    p_up.add_argument("--retry-no-sub", action="store_true", help="重试此前无字幕场次")
+    p_up.add_argument("--force", action="store_true", help="强制刷新已有分 P 元信息并重新标记待转录")
     p_up.set_defaults(func=cmd_ingest_up)
 
-    p_loc = sub.add_parser("ingest-local", help="导入本地 B 站 BCC JSON 或 SRT 字幕文件")
+    p_loc = sub.add_parser("ingest-local", help="导入本地 JSON 或 SRT 字幕文件")
     p_loc.add_argument("file", help="本地 .json 或 .srt 文件路径")
-    p_loc.add_argument("--up-name", required=True, help="UP 主简称（如 嘉然）")
+    p_loc.add_argument("--up-name", required=True, help="UP 主简称（如 沐霂）")
     p_loc.add_argument("--bvid", required=True, help="对应 BV 号")
     p_loc.add_argument("--page", type=int, default=1, help="分 P 号（默认 1）")
     p_loc.add_argument("--pub-date", required=True, help="发布日期 YYYY-MM-DD")
@@ -574,63 +506,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--export-clips", default=None, help="预留：导出 FFmpeg 切片清单 JSON 路径")
     p_search.set_defaults(func=cmd_search)
 
-    p_retry = sub.add_parser("retry-failed", help="仅重试此前抓取失败或待登录的 BV 号")
-    p_retry.add_argument("--include-no-sub", action="store_true", help="同时重试此前标记无字幕的场次")
+    p_retry = sub.add_parser("retry-failed", help="仅重试此前元信息抓取失败的 BV 号")
     p_retry.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
     p_retry.set_defaults(func=cmd_retry_failed)
 
-    p_opt = sub.add_parser("optimize-db", help="批量抓完后压缩优化 FTS5 索引并回收 WAL")
+    p_opt = sub.add_parser("optimize-db", help="批量更新后压缩优化 FTS5 索引并回收 WAL")
     p_opt.set_defaults(func=cmd_optimize_db)
 
     p_norm = sub.add_parser(
         "normalize-corpus",
-        help="按 config/correction_rules.json 对存量数据库执行枝江专有名词纠错修复（FTS5 加速）",
+        help="按 config/correction_rules.json 对存量数据库执行四禧丸子专有名词纠错修复（FTS5 加速）",
     )
     p_norm.add_argument("--dry-run", action="store_true", help="仅预览将修正条数与样例，不写库")
     p_norm.add_argument("--batch-size", type=int, default=500, help="每事务更新条数（默认 500）")
     p_norm.set_defaults(func=cmd_normalize_corpus)
-
-    p_asr = sub.add_parser(
-        "backfill-asr",
-        help="针对无自带字幕的分 P 提取纯音频并运行本地 GPU faster-whisper 转录补录",
-    )
-    p_asr.add_argument("--bvid", default=None, help="仅补录指定 BV 号")
-    p_asr.add_argument("--page", type=int, default=None, help="仅补录指定分 P（配合 --bvid）")
-    p_asr.add_argument("--up", default=None, help="仅补录指定 UP 主（如 嘉然）")
-    p_asr.add_argument("--limit", type=int, default=5, help="本次最多处理分 P 数（默认 5，0=全部无字幕分 P）")
-    p_asr.add_argument("--min-duration", type=int, default=15, help="跳过小于此秒数的碎片分 P（默认 15s）")
-    p_asr.add_argument("--max-duration", type=int, default=None, help="仅处理不超过此秒数的分 P")
-    p_asr.add_argument("--shortest-first", action="store_true", help="优先处理时长较短的分 P（适合试跑）")
-    p_asr.add_argument("--force", action="store_true", help="强制覆盖已有字幕（慎用）")
-    p_asr.add_argument(
-        "--retranscribe-legacy-asr",
-        action="store_true",
-        help="仅重录旧版粗断句 asr-large-v3-turbo 分 P 并升级为词级时间戳 asr-v2-large-v3-turbo（支持断点续跑）",
-    )
-    p_asr.add_argument("--model", default="large-v3-turbo", help="Whisper 模型名（默认 large-v3-turbo）")
-    p_asr.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="推理设备")
-    p_asr.add_argument("--compute-type", default="int8_float16", help="计算精度（推荐 int8_float16）")
-    p_asr.add_argument("--batch-size", type=int, default=12, help="GPU 批处理大小（默认 12）")
-    p_asr.add_argument("--beam-size", type=int, default=2, help="解码束宽（默认 2，减少漏标点与乱码）")
-    p_asr.add_argument("--chunk-length", type=int, default=10, help="VAD 切片上限秒数（默认 10s，防止合并超长句）")
-    p_asr.add_argument("--word-timestamps", action="store_true", help="开启词级时间戳对齐（现已默认开启，保留参数兼容）")
-    p_asr.add_argument("--no-word-timestamps", action="store_true", help="关闭词级时间戳（仅极速测试用）")
-    p_asr.add_argument("--workers", type=int, default=1, help="单进程内 GPU 推理线程数（默认 1，多并行请用分片多进程）")
-    p_asr.add_argument("--prefetch", type=int, default=2, help="后台预取下载+FFmpeg 转码线程数（推荐 1~2）")
-    p_asr.add_argument("--shard-index", type=int, default=0, help="多进程分片序号（0 开始）")
-    p_asr.add_argument("--shard-total", type=int, default=1, help="多进程分片总数（如 2 表示双进程独立 CUDA 并行）")
-    p_asr.add_argument("--hf-mirror", action="store_true", help="使用 hf-mirror.com 镜像下载模型")
-    p_asr.add_argument("--keep-audio", action="store_true", help="保留临时音频文件（调试用）")
-    p_asr.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
-    p_asr.set_defaults(func=cmd_backfill_asr)
-
-    p_resplit = sub.add_parser(
-        "resplit-asr",
-        help="对存量 ASR 超长句字幕执行多级智能重断句与异常符号清理（纯 CPU 几秒完成）",
-    )
-    p_resplit.add_argument("--max-chars", type=int, default=22, help="单行目标字数上限（默认 22 字）")
-    p_resplit.add_argument("--dry-run", action="store_true", help="仅预览重断句前后行数，不写库")
-    p_resplit.set_defaults(func=cmd_resplit_asr)
 
     p_stats = sub.add_parser("stats", help="查看当前语料库统计概览")
     p_stats.set_defaults(func=cmd_stats)

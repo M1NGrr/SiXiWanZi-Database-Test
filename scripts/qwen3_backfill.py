@@ -1,20 +1,17 @@
-"""基于 Qwen3-ASR-1.7B + Silero VAD + Qwen3-ForcedAligner-0.6B 的高性能多进程分片校正引擎.
+"""基于 Qwen3-ASR-1.7B + 向量化 VAD + Qwen3-ForcedAligner-0.6B 的高性能本地转录引擎.
 
-性能优化（面向 RTX 5090 D v2 24GB）：
-  1. 预取线程下沉全套 CPU/IO 工作：下载 B 站 DASH 音频 -> FFmpeg 转 16kHz WAV -> Silero VAD 切段 -> 按时长排序 -> 即刻删 WAV；
-     GPU 主线程零 CPU 等待，连续吃满 Tensor Core；
-  2. 批处理合并重试：整场触发热词泄露/异常复读的音频块汇总后一次性 batch 无热词重试（告别串行 batch=1 拖慢）；
-  3. 支持多进程 GPU 分片并行（--shard-index / --shard-total，推荐 2 分片 × batch_size=28，合计显存 ~15~18 GB / 24 GB）；
-  4. 按场次成员动态裁剪热词 + 歌回/外语自适应语种 + 人工锁定防覆盖 + PAUSE_QWEN3 优雅断点续跑。
+核心架构（面向本地 GPU）：
+  1. 预取线程下沉全套 CPU/IO 工作：下载 B 站 DASH 音频 -> FFmpeg 转 16kHz WAV -> NumPy 向量化能量 VAD 切段 -> 按时长排序 -> 即刻删 WAV；
+  2. 两段解耦批推理 + 动态时长/Token 分桶：先纯 ASR 批处理并合并重试热词泄露/复读块，再交 ForcedAligner 逐字对齐；
+  3. 配合 sixiwanzi_corpus/qwen_segmenter.py（停顿切句、防拉伸、极短碎句合并）与 normalizer.py 专有名词纠错直接入库；
+  4. 支持按场次成员动态裁剪热词 + 歌回/外语自适应语种 + 人工锁定防覆盖 + PAUSE_QWEN3 优雅断点续跑。
 """
 
 from __future__ import annotations
 
 import argparse
 import gc
-import json
 import logging
-import os
 import queue
 import re
 import shutil
@@ -32,22 +29,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import numpy as np
 import torch
-import zhconv
 from qwen_asr import Qwen3ASRModel
 
 from sixiwanzi_corpus.bilibili_client import BilibiliClient
-from sixiwanzi_corpus.cleaner import clean_subtitle_text, is_noise_line, normalize_timestamp
 from sixiwanzi_corpus.config import AppConfig, load_config
 from sixiwanzi_corpus.db import CorpusDB, SubtitleRow, VideoRecord
-from sixiwanzi_corpus.qwen_segmenter import (
-    align_sentences_to_timestamps,
-    normalize_qwen_text as _normalize_qwen_text,
-    split_sentences_clean as _split_sentences_clean,
-)
+from sixiwanzi_corpus.qwen_segmenter import align_sentences_to_timestamps
 
 ASR_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "Qwen3-ASR-1.7B"
 ALIGNER_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "Qwen3-ForcedAligner-0.6B"
-AUDIT_JSON_PATH = PROJECT_ROOT / "data" / "tmp_asr" / "qwen3_audit.json"
 WAV_TMP_DIR = PROJECT_ROOT / "data" / "tmp_asr" / "qwen3_wav"
 PAUSE_SENTINEL = PROJECT_ROOT / "data" / "tmp_asr" / "PAUSE_QWEN3"
 
@@ -75,14 +65,8 @@ _CONTEXT_TOKENS = tuple(
 )
 _MULTILINGUAL_TITLE_RE = re.compile(r"歌回|弹唱|唱歌|点歌|KTV|英文|英语|外语|日语|翻唱", re.IGNORECASE)
 
-_SPACED_UPPER_RE = re.compile(r"(?<![A-Za-z])([A-Z])(?:\s+([A-Z]))+(?![A-Za-z])")
 _REPEAT_CHAR_RE = re.compile(r"([^哈呵嘿嘻啊哦哇呜嗯哼诶哎\.…!\?！？~～])\1{6,}")
 _REPEAT_PHRASE_RE = re.compile(r"(.{2,6}?)\1{4,}")
-_NON_WORD_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
-_CLAUSE_HINT_RE = re.compile(
-    r"(?=(?:就是|然后|但是|因为|所以|不过|其实|而且|如果|哈哈+|呜呜+|啊啊+|"
-    r"不是|这个|那个|你们|我们|大家|感觉|觉得|好像|真的|可以|怎么|什么|为什么))"
-)
 
 
 def _ts() -> str:
@@ -315,56 +299,30 @@ def list_targets(
             for r in rows:
                 _add(dict(r), "manual", "explicit_bvid")
         else:
-            if mode in ("p0", "both"):
-                if AUDIT_JSON_PATH.exists():
-                    audit = json.loads(AUDIT_JSON_PATH.read_text(encoding="utf-8"))
-                    for it in audit.get("p0", []):
-                        r = conn.execute(
-                            "SELECT * FROM videos WHERE bvid = ? AND page = ?",
-                            (it["bvid"], int(it["page"])),
-                        ).fetchone()
-                        if r:
-                            _add(dict(r), "P0", str(it.get("reason") or "p0_audit"))
-            if mode in ("p1", "both"):
+            if mode == "pending":
                 rows = conn.execute(
                     """
                     SELECT * FROM videos
-                     WHERE subtitle_status = 'ok'
-                       AND (subtitle_lan = 'asr-v2-large-v3-turbo' OR subtitle_lan = 'asr-large-v3-turbo')
-                     ORDER BY (line_count * 60.0 / NULLIF(duration_sec, 0)) ASC, duration_sec DESC, bvid ASC, page ASC
-                    """
-                ).fetchall()
-                for r in rows:
-                    dur = int(r["duration_sec"] or 0)
-                    lpm = round(int(r["line_count"] or 0) * 60.0 / dur, 2) if dur > 0 else 0.0
-                    _add(dict(r), "P1", f"whisper({lpm}/min)")
-            if mode == "quality-flagged":
-                rows = conn.execute(
-                    """
-                    SELECT * FROM videos
-                     WHERE (subtitle_status = 'no_subtitle' AND duration_sec >= 15)
-                        OR (subtitle_status = 'ok' AND subtitle_lan = 'ai-zh' AND extra_meta LIKE '%"needs_asr_review": true%')
-                     ORDER BY pub_date DESC, bvid DESC, page ASC
-                    """
-                ).fetchall()
-                for r in rows:
-                    reason = "no_subtitle" if r["subtitle_status"] == "no_subtitle" else "ingest_quality_flagged"
-                    _add(dict(r), "QF", reason)
-            if mode == "ai-zh":
-                rows = conn.execute(
-                    """
-                    SELECT * FROM videos
-                     WHERE subtitle_status = 'ok'
-                       AND subtitle_lan = 'ai-zh'
+                     WHERE subtitle_status IN ('pending', 'no_subtitle')
                        AND duration_sec >= 15
                      ORDER BY pub_ts DESC, bvid DESC, page ASC
                     """
                 ).fetchall()
                 for r in rows:
-                    meta_raw = str(r["extra_meta"] or "")
-                    if not force and '"qwen3_keep_ai_zh": true' in meta_raw:
-                        continue
-                    _add(dict(r), "AI", "stock_ai_zh")
+                    _add(dict(r), "NEW", str(r["subtitle_status"]))
+            elif mode == "all-non-qwen":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM videos
+                     WHERE subtitle_status != 'asr_empty'
+                       AND COALESCE(subtitle_lan, '') != ?
+                       AND duration_sec >= 15
+                     ORDER BY pub_ts DESC, bvid DESC, page ASC
+                    """,
+                    (QWEN3_LAN_TAG,),
+                ).fetchall()
+                for r in rows:
+                    _add(dict(r), "BACKFILL", str(r["subtitle_lan"] or r["subtitle_status"]))
 
     if shard_total > 1:
         targets = [t for i, t in enumerate(targets) if (i % shard_total) == shard_index]
@@ -888,27 +846,6 @@ def run_backfill(
                 except Exception:
                     pass
 
-            if old_lan == "ai-zh" and old_lines >= 80 and len(sub_rows) < int(old_lines * 0.42):
-                kept_existing += 1
-                try:
-                    meta_obj = json.loads(str(item.get("extra_meta") or "{}"))
-                    if not isinstance(meta_obj, dict):
-                        meta_obj = {}
-                except Exception:
-                    meta_obj = {}
-                meta_obj["qwen3_keep_ai_zh"] = True
-                meta_obj["qwen3_keep_reason"] = f"lines_{len(sub_rows)}_vs_{old_lines}"
-                with db.session() as conn:
-                    conn.execute(
-                        "UPDATE videos SET extra_meta = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE bvid = ? AND page = ?",
-                        (json.dumps(meta_obj, ensure_ascii=False), b, p),
-                    )
-                emit(
-                    f"[{idx}/{len(filtered_targets)}] [KEEP_AI_ZH] {up} {b} P{p} "
-                    f"(old={old_lines}, qwen3={len(sub_rows)}，保留原字幕并打标跳过 | gpu={st['infer_sec']}s)"
-                )
-                continue
-
             if not sub_rows:
                 if old_lines == 0:
                     with db.session() as conn:
@@ -982,8 +919,13 @@ def run_backfill(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Qwen3-ASR-1.7B + Silero VAD + ForcedAligner 高速分片校正引擎")
-    parser.add_argument("--mode", choices=("p0", "p1", "both", "quality-flagged", "ai-zh"), default="p1")
+    parser = argparse.ArgumentParser(description="Qwen3-ASR-1.7B + 向量化 VAD + ForcedAligner 本地转录引擎")
+    parser.add_argument(
+        "--mode",
+        choices=("pending", "all-non-qwen"),
+        default="pending",
+        help="pending=仅转录新登记/未转录分 P（默认）；all-non-qwen=补齐库内所有非 Qwen3 分 P",
+    )
     parser.add_argument("--bvid", help="可选：指定单个 BV 号测试/重录")
     parser.add_argument("--page", type=int, help="可选：配合 --bvid 指定单个分 P")
     parser.add_argument("--up", help="可选：仅处理指定成员（沐霂/又一/恬豆/梨安）")

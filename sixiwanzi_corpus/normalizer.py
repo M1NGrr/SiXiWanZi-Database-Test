@@ -1,4 +1,4 @@
-"""枝江专有名词纠错归一化引擎 + 搜索同音/别名模糊扩展器."""
+"""四禧丸子专有名词纠错归一化引擎 + 搜索同音/别名/数词模糊扩展器."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def apply_domain_corrections(
     pub_date: Optional[str] = None,
     rules_path: Path = DEFAULT_RULES_PATH,
 ) -> str:
-    """对单条字幕正文执行枝江专有名词 Tier 1 & Tier 2 纠错（支持按 UP 主与日期范围约束，幂等安全）."""
+    """对单条字幕正文执行四禧丸子专有名词 Tier 1 & Tier 2 纠错（支持按 UP 主与日期范围约束，幂等安全）."""
     if not text:
         return text
     bundle = load_rules(rules_path)

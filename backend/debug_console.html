@@ -807,7 +807,7 @@ async function checkAuth() {
   } else {
     badge.className = 'pill warn';
     badge.textContent = '未登录 B 站（点此登录）';
-    detail.innerHTML = `<span style="color:var(--warn);font-weight:600;">当前未检测到有效 B 站登录态。</span>抓取官方 AI 字幕（ai-zh）需要先扫码登录或填写 SESSDATA。`;
+    detail.innerHTML = `<span style="color:var(--warn);font-weight:600;">当前未检测到有效 B 站登录态。</span>抓取高码率音频流与降低接口风控建议先扫码登录或填写 SESSDATA；此处增量抓取仅登记新回放元信息，转录由本地 Qwen3-ASR 流水线统一执行。`;
   }
 }
 

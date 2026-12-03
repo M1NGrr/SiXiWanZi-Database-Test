@@ -1,4 +1,4 @@
-"""抓取、清洗、标准化与增量入库编排模块（支持直接抓取「直播回放」合集/系列）."""
+"""直播回放元信息抓取、登记与本地字幕导入模块（全量转录统一交由本地 Qwen3-ASR 流水线）."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .bilibili_client import BilibiliAPIError, BilibiliClient, DEFAULT_LAN_PRIORITY
+from .bilibili_client import BilibiliClient
 from .cleaner import clean_bcc_payload, clean_srt_text
 from .config import AppConfig
 from .db import CorpusDB, SubtitleRow, VideoRecord
@@ -22,13 +22,9 @@ class IngestSummary:
     run_id: str
     videos_seen: int = 0
     parts_processed: int = 0
-    parts_ok: int = 0
+    parts_registered: int = 0
     parts_skipped: int = 0
-    parts_no_subtitle: int = 0
-    parts_pending_login: int = 0
     parts_failed: int = 0
-    lines_inserted: int = 0
-    lines_duplicate: int = 0
     errors: List[str] = field(default_factory=list)
 
 
@@ -39,15 +35,13 @@ def ingest_bvids(
     *,
     up_name_override: Optional[str] = None,
     pages_filter: Optional[Sequence[int]] = None,
-    prefer_lans: Sequence[str] = DEFAULT_LAN_PRIORITY,
     force: bool = False,
-    retry_no_sub: bool = False,
     cooldown_every: int = 30,
     cooldown_sec: float = 8.0,
     client: Optional[BilibiliClient] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> IngestSummary:
-    """对给定 BV 号列表执行分 P 抓取、AI 字幕清洗与增量入库（支持秒级断点跳过与礼貌冷却）."""
+    """拉取指定 BV 号的视频与分 P 元信息并登记为 pending，供本地 Qwen3-ASR 统一转录."""
     db.init_db()
     run_id = uuid.uuid4().hex[:12]
     summary = IngestSummary(run_id=run_id)
@@ -74,11 +68,11 @@ def ingest_bvids(
                 continue
             summary.videos_seen += 1
 
-            # 断点续抓秒级预判：整部视频全部分 P 均已入库（且无强制/指定分 P）时直接跳过，不发任何 HTTP 请求
+            # 断点续抓秒级预判：整部视频全部分 P 均已转录或无有效人声时直接跳过，不发任何 HTTP 请求
             if (
                 not force
                 and page_allow is None
-                and db.is_bvid_completed(bvid, allow_no_subtitle=not retry_no_sub)
+                and db.is_bvid_completed(bvid, allow_no_subtitle=True)
             ):
                 summary.parts_skipped += 1
                 emit(f"[{idx}/{total_bvids}] 已完整入库，跳过网络请求: {bvid}")
@@ -115,166 +109,39 @@ def ingest_bvids(
                 existing = db.get_video(vinfo.bvid, p.page)
                 if existing and not force:
                     st = existing.get("subtitle_status")
-                    if st == "ok":
+                    if st in ("ok", "asr_empty", "pending", "no_subtitle"):
                         summary.parts_skipped += 1
                         emit(
-                            f"[{idx}/{total_bvids}] 跳过已入库: {up_name} {vinfo.bvid} P{p.page} ({vinfo.pub_date})"
+                            f"[{idx}/{total_bvids}] 跳过已登记分 P ({st}): {up_name} {vinfo.bvid} P{p.page} ({vinfo.pub_date})"
                         )
-                        db.log_ingest(run_id, vinfo.bvid, p.page, "skipped", "already ok")
-                        continue
-                    if st in ("no_subtitle", "asr_empty") and not retry_no_sub:
-                        summary.parts_skipped += 1
-                        db.log_ingest(
-                            run_id, vinfo.bvid, p.page, "skipped", f"previously {st}"
-                        )
+                        db.log_ingest(run_id, vinfo.bvid, p.page, "skipped", f"already {st}")
                         continue
 
-                try:
-                    tracks = bili.list_subtitle_tracks(vinfo.bvid, p.cid)
-                    chosen = bili.pick_subtitle_track(tracks, prefer_lans=prefer_lans)
-                    if chosen is None:
-                        if not bili.has_sessdata:
-                            # 未配置 SESSDATA 时不误判为 no_subtitle，保持 pending 便于登录后直接增量补抓
-                            vid_rec = VideoRecord(
-                                bvid=vinfo.bvid,
-                                page=p.page,
-                                cid=p.cid,
-                                up_uid=vinfo.up_uid,
-                                up_name=up_name,
-                                raw_up_name=vinfo.raw_up_name,
-                                title=vinfo.title,
-                                part_title=p.part_title,
-                                pub_date=vinfo.pub_date,
-                                pub_ts=vinfo.pub_ts,
-                                duration_sec=p.duration_sec or vinfo.duration_sec,
-                                subtitle_lan="",
-                                subtitle_status="pending",
-                                line_count=0,
-                                extra_meta=extra_meta,
-                            )
-                            db.save_video_and_subtitles(vid_rec, [], replace_existing=False)
-                            summary.parts_pending_login += 1
-                            msg = (
-                                f"[{idx}/{total_bvids}] {up_name} {vinfo.bvid} P{p.page} "
-                                "未获取到字幕轨（未配置 B 站登录 Cookie SESSDATA，已暂存为 pending）"
-                            )
-                            emit(msg)
-                            db.log_ingest(run_id, vinfo.bvid, p.page, "pending_login", msg)
-                            continue
-
-                        vid_rec = VideoRecord(
-                            bvid=vinfo.bvid,
-                            page=p.page,
-                            cid=p.cid,
-                            up_uid=vinfo.up_uid,
-                            up_name=up_name,
-                            raw_up_name=vinfo.raw_up_name,
-                            title=vinfo.title,
-                            part_title=p.part_title,
-                            pub_date=vinfo.pub_date,
-                            pub_ts=vinfo.pub_ts,
-                            duration_sec=p.duration_sec or vinfo.duration_sec,
-                            subtitle_lan="",
-                            subtitle_status="no_subtitle",
-                            line_count=0,
-                            extra_meta=extra_meta,
-                        )
-                        db.save_video_and_subtitles(vid_rec, [], replace_existing=False)
-                        summary.parts_no_subtitle += 1
-                        emit(
-                            f"[{idx}/{total_bvids}] 无字幕轨: {up_name} {vinfo.bvid} P{p.page} {vinfo.title[:30]}"
-                        )
-                        db.log_ingest(
-                            run_id, vinfo.bvid, p.page, "no_subtitle", "该分 P 暂无 B 站字幕轨"
-                        )
-                        continue
-
-                    raw_sub = bili.fetch_subtitle_json(chosen.subtitle_url)
-                    cleaned_items = clean_bcc_payload(
-                        raw_sub, up_name=up_name, pub_date=vinfo.pub_date
-                    )
-                    source_tag = (
-                        "bilibili_ai"
-                        if chosen.lan.startswith("ai-") or chosen.ai_type > 0
-                        else "bilibili_cc"
-                    )
-                    rows = [
-                        SubtitleRow(
-                            up_name=up_name,
-                            bvid=vinfo.bvid,
-                            page=p.page,
-                            pub_date=vinfo.pub_date,
-                            start_sec=item.start_sec,
-                            end_sec=item.end_sec,
-                            content=item.content,
-                            scene_type="unknown",
-                            is_visible=1,
-                            source=source_tag,
-                        )
-                        for item in cleaned_items
-                    ]
-                    part_dur = int(p.duration_sec or vinfo.duration_sec or 0)
-                    part_extra = dict(extra_meta)
-                    quality_warn = ""
-                    if rows and part_dur >= 600 and source_tag == "bilibili_ai":
-                        lpm = round(len(rows) * 60.0 / part_dur, 2)
-                        span_cov = round(
-                            max(0.0, rows[-1].end_sec - rows[0].start_sec) / part_dur, 3
-                        )
-                        needs_review = bool(lpm < 8.0 or span_cov < 0.70)
-                        part_extra["subtitle_quality"] = {
-                            "lpm": lpm,
-                            "span_cov": span_cov,
-                            "needs_asr_review": needs_review,
-                        }
-                        if needs_review:
-                            quality_warn = f" [质检预警: lpm={lpm}, cov={span_cov*100:.1f}%，建议 Qwen3 补录]"
-                    vid_rec = VideoRecord(
-                        bvid=vinfo.bvid,
-                        page=p.page,
-                        cid=p.cid,
-                        up_uid=vinfo.up_uid,
-                        up_name=up_name,
-                        raw_up_name=vinfo.raw_up_name,
-                        title=vinfo.title,
-                        part_title=p.part_title,
-                        pub_date=vinfo.pub_date,
-                        pub_ts=vinfo.pub_ts,
-                        duration_sec=part_dur,
-                        subtitle_lan=chosen.lan,
-                        subtitle_status="ok" if rows else "no_subtitle",
-                        line_count=len(rows),
-                        extra_meta=part_extra,
-                    )
-                    inserted, dup = db.save_video_and_subtitles(
-                        vid_rec, rows, replace_existing=force
-                    )
-                    summary.lines_inserted += inserted
-                    summary.lines_duplicate += dup
-                    if rows:
-                        summary.parts_ok += 1
-                        emit(
-                            f"[{idx}/{total_bvids}] 入库成功: {up_name} {vinfo.bvid} P{p.page} "
-                            f"({vinfo.pub_date}) [{chosen.lan}] +{inserted}条{quality_warn} | {vinfo.title[:28]}"
-                        )
-                        db.log_ingest(
-                            run_id,
-                            vinfo.bvid,
-                            p.page,
-                            "ok",
-                            f"lan={chosen.lan} inserted={inserted} dup={dup}",
-                        )
-                    else:
-                        summary.parts_no_subtitle += 1
-                        db.log_ingest(
-                            run_id, vinfo.bvid, p.page, "no_subtitle", "cleaned lines=0"
-                        )
-                except (BilibiliAPIError, Exception) as exc:
-                    summary.parts_failed += 1
-                    msg = f"[{idx}/{total_bvids}] {vinfo.bvid} P{p.page} 抓取字幕失败: {exc}"
-                    summary.errors.append(msg)
-                    emit(msg)
-                    db.log_ingest(run_id, vinfo.bvid, p.page, "failed", msg)
+                part_dur = int(p.duration_sec or vinfo.duration_sec or 0)
+                vid_rec = VideoRecord(
+                    bvid=vinfo.bvid,
+                    page=p.page,
+                    cid=p.cid,
+                    up_uid=vinfo.up_uid,
+                    up_name=up_name,
+                    raw_up_name=vinfo.raw_up_name,
+                    title=vinfo.title,
+                    part_title=p.part_title,
+                    pub_date=vinfo.pub_date,
+                    pub_ts=vinfo.pub_ts,
+                    duration_sec=part_dur,
+                    subtitle_lan="",
+                    subtitle_status="pending",
+                    line_count=0,
+                    extra_meta=extra_meta,
+                )
+                db.save_video_and_subtitles(vid_rec, [], replace_existing=False)
+                summary.parts_registered += 1
+                emit(
+                    f"[{idx}/{total_bvids}] 已登记待 Qwen3 转录: {up_name} {vinfo.bvid} P{p.page} "
+                    f"({vinfo.pub_date}, {part_dur}s) | {vinfo.title[:28]}"
+                )
+                db.log_ingest(run_id, vinfo.bvid, p.page, "pending", "registered for qwen3_asr")
     finally:
         if own_client:
             bili.close()
@@ -296,10 +163,9 @@ def ingest_from_up(
     since_date: Optional[str] = None,
     until_date: Optional[str] = None,
     force: bool = False,
-    retry_no_sub: bool = False,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> IngestSummary:
-    """按 UP 主简称或 UID 拉取「直播回放」合集/系列并增量入库.
+    """按 UP 主简称或 UID 拉取「直播回放」合集/系列并登记待 Qwen3 转录分 P.
 
     默认 source='auto'：优先使用 config/up_list.json 中已核实的「直播回放」series_id，
     直接精准拉取该成员全部回放，不混入切片/Vlog/MV！
@@ -365,14 +231,13 @@ def ingest_from_up(
         if title_contains:
             briefs = [b for b in briefs if title_contains in b.title]
         bvids = [b.bvid for b in briefs if b.bvid]
-        emit(f"[{up_name}] 获取到 {len(bvids)} 个回放视频，开始逐分 P 抓取 AI 字幕...")
+        emit(f"[{up_name}] 获取到 {len(bvids)} 个回放视频，开始登记分 P 元信息...")
         return ingest_bvids(
             db,
             config,
             bvids,
             up_name_override=up_name,
             force=force,
-            retry_no_sub=retry_no_sub,
             client=bili,
             progress_cb=progress_cb,
         )
@@ -391,7 +256,7 @@ def ingest_local_file(
     scene_type: str = "unknown",
     force: bool = False,
 ) -> tuple[int, int]:
-    """导入本地 BCC JSON 或 SRT 字幕文件（用于离线验证、历史归档或 Whisper 补全）."""
+    """导入本地 JSON 或 SRT 字幕文件（用于离线验证或人工归档导入）."""
     db.init_db()
     path = Path(file_path)
     if not path.exists():
@@ -458,7 +323,7 @@ def seed_demo_data(db: CorpusDB) -> Dict[str, Any]:
                 part_title="P1 杂谈与点歌",
                 pub_date="2025-05-12",
                 duration_sec=7200,
-                subtitle_lan="ai-zh",
+                subtitle_lan="asr-qwen3-1.7b",
                 subtitle_status="ok",
                 extra_meta={"demo": True},
             ),
@@ -483,7 +348,7 @@ def seed_demo_data(db: CorpusDB) -> Dict[str, Any]:
                 part_title="P1 练歌与聊天",
                 pub_date="2025-06-18",
                 duration_sec=6800,
-                subtitle_lan="ai-zh",
+                subtitle_lan="asr-qwen3-1.7b",
                 subtitle_status="ok",
                 extra_meta={"demo": True},
             ),
@@ -509,7 +374,7 @@ def seed_demo_data(db: CorpusDB) -> Dict[str, Any]:
                 part_title="P1 谁是卧底",
                 pub_date="2025-08-20",
                 duration_sec=7600,
-                subtitle_lan="ai-zh",
+                subtitle_lan="asr-qwen3-1.7b",
                 subtitle_status="ok",
                 extra_meta={"demo": True},
             ),
@@ -534,7 +399,7 @@ def seed_demo_data(db: CorpusDB) -> Dict[str, Any]:
                 part_title="P1 生日会主舞台",
                 pub_date="2025-09-05",
                 duration_sec=7100,
-                subtitle_lan="ai-zh",
+                subtitle_lan="asr-qwen3-1.7b",
                 subtitle_status="ok",
                 extra_meta={"demo": True},
             ),
