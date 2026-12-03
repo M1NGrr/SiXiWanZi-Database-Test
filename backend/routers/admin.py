@@ -21,6 +21,11 @@ from sixiwanzi_corpus.clip_planner import plan_clip_job
 from sixiwanzi_corpus.config import load_config, save_cookie_to_env
 from sixiwanzi_corpus.db import CorpusDB
 from sixiwanzi_corpus.ingest import ingest_bvids, ingest_from_up
+from sixiwanzi_corpus.manual_backfill import (
+    backfill_manual_video,
+    extract_bvid,
+    parse_override_pub_date,
+)
 from sixiwanzi_corpus.normalizer import (
     append_literal_replace_rule,
     preview_literal_replace_rule,
@@ -45,6 +50,28 @@ class IngestStartRequest(BaseModel):
     until_date: Optional[str] = Field(default=None, description="截止日期 YYYY-MM-DD")
     bvids: List[str] = Field(default_factory=list, description="可选：直接指定若干 BV 号抓取")
     force: bool = Field(default=False, description="是否覆盖已入库分 P")
+    check_new_parts: bool = Field(default=False, description="是否强制复检远端分 P 列表以发现同 BV 追加的新分 P")
+
+
+class ManualBackfillRequest(BaseModel):
+    video: str = Field(..., min_length=6, description="B 站 BV 号或完整视频链接")
+    up_name: Optional[str] = Field(
+        default=None,
+        description="归属成员简称/别名/UID（沐霂/又一/恬豆/梨安；非官方账号投稿的民间录播必填）",
+    )
+    pages: Optional[List[int]] = Field(default=None, description="可选：仅补录指定分 P 列表")
+    pub_date: Optional[str] = Field(
+        default=None, description="可选：覆写日期 YYYY-MM-DD（默认严格按 B 站视频投稿时间）"
+    )
+    title: Optional[str] = Field(default=None, description="可选：自定义标题（默认使用 B 站原标题）")
+    note: str = Field(default="", max_length=300, description="可选：补录备注")
+    register_only: bool = Field(
+        default=False, description="True=仅登记为 pending 立即返回；False=后台一键完成转录/声纹/纠错"
+    )
+    skip_voiceprint: bool = Field(default=False, description="跳过声纹打分")
+    skip_normalize: bool = Field(default=False, description="跳过专有名词纠错")
+    skip_optimize: bool = Field(default=False, description="跳过 FTS5 索引优化")
+    force: bool = Field(default=False, description="是否强制重录已有分 P")
 
 
 class ClipPlanRequest(BaseModel):
@@ -120,6 +147,23 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
         "last_summary": "",
         "last_finished_at": None,
     }
+
+    backfill_lock = threading.Lock()
+    backfill_state: Dict[str, Any] = {
+        "running": False,
+        "bvid": "",
+        "logs": [],
+        "last_result": None,
+        "last_error": None,
+        "last_finished_at": None,
+    }
+
+    def _append_backfill_log(msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        with backfill_lock:
+            backfill_state["logs"].append(f"[{ts}] {msg}")
+            if len(backfill_state["logs"]) > 500:
+                backfill_state["logs"] = backfill_state["logs"][-500:]
 
     def _append_log(msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -207,6 +251,7 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
                         cfg,
                         body.bvids,
                         force=body.force,
+                        check_new_parts=body.check_new_parts,
                         progress_cb=_append_log,
                     )
                     total_registered += s.parts_registered
@@ -231,6 +276,7 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
                             since_date=body.since_date,
                             until_date=body.until_date,
                             force=body.force,
+                            check_new_parts=body.check_new_parts,
                             progress_cb=_append_log,
                         )
                         total_registered += s.parts_registered
@@ -260,6 +306,88 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
     def ingest_status() -> Dict[str, Any]:
         with ingest_lock:
             return dict(ingest_state)
+
+    @router.post(
+        "/videos/backfill",
+        summary="主动补录单个视频（支持民间录播/非回放列表视频，按投稿时间插入；仅本地后端私有入口）",
+    )
+    def manual_backfill_video_endpoint(body: ManualBackfillRequest) -> Dict[str, Any]:
+        cfg = load_config(db_path=db.db_path)
+        try:
+            bvid = extract_bvid(body.video)
+            if body.pub_date:
+                parse_override_pub_date(body.pub_date)
+            if body.up_name and body.up_name.strip():
+                if cfg.resolve_member(body.up_name.strip()) is None:
+                    valid = " / ".join(m.up_name for m in cfg.members)
+                    raise ValueError(f"无法识别归属成员 {body.up_name!r}，请指定：{valid}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if body.register_only:
+            try:
+                return backfill_manual_video(
+                    db,
+                    cfg,
+                    bvid,
+                    up_name=body.up_name,
+                    pages_filter=body.pages,
+                    pub_date_override=body.pub_date,
+                    title_override=body.title,
+                    note=body.note,
+                    register_only=True,
+                    force=body.force,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"补录登记失败: {exc}")
+
+        with backfill_lock:
+            if backfill_state["running"]:
+                raise HTTPException(status_code=409, detail="当前已有主动补录任务正在运行")
+            backfill_state["running"] = True
+            backfill_state["bvid"] = bvid
+            backfill_state["logs"] = []
+            backfill_state["last_result"] = None
+            backfill_state["last_error"] = None
+
+        def _bf_worker() -> None:
+            try:
+                res = backfill_manual_video(
+                    db,
+                    cfg,
+                    bvid,
+                    up_name=body.up_name,
+                    pages_filter=body.pages,
+                    pub_date_override=body.pub_date,
+                    title_override=body.title,
+                    note=body.note,
+                    register_only=False,
+                    skip_voiceprint=body.skip_voiceprint,
+                    skip_normalize=body.skip_normalize,
+                    skip_optimize=body.skip_optimize,
+                    force=body.force,
+                    progress_cb=_append_backfill_log,
+                )
+                with backfill_lock:
+                    backfill_state["last_result"] = res
+            except Exception as exc:
+                _append_backfill_log(f"主动补录失败：{exc}")
+                with backfill_lock:
+                    backfill_state["last_error"] = str(exc)
+            finally:
+                with backfill_lock:
+                    backfill_state["running"] = False
+                    backfill_state["last_finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+        threading.Thread(target=_bf_worker, daemon=True).start()
+        return {"started": True, "bvid": bvid, "status_url": "/api/v1/admin/videos/backfill/status"}
+
+    @router.get("/videos/backfill/status", summary="查询主动补录后台任务进度与结果")
+    def manual_backfill_status() -> Dict[str, Any]:
+        with backfill_lock:
+            return dict(backfill_state)
 
     @router.patch("/videos/{bvid}/visibility", summary="设置视频分 P 可见性（1=可见，0=隐藏）")
     def patch_video_visibility(bvid: str, body: VisibilityPatchRequest) -> Dict[str, Any]:

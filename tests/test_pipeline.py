@@ -930,3 +930,629 @@ def test_qwen_segmenter_five_optimizations() -> None:
     assert res_tiny[0][2] == "卧槽！吓死我了！"
     assert res_tiny[0][0] == pytest.approx(201.0, abs=0.05)
     assert res_tiny[0][1] == pytest.approx(202.05, abs=0.05)
+
+
+def test_auto_discover_appended_parts_on_same_bvid(tmp_path: Path) -> None:
+    """验证同 BV 后续在 B 站追加新分 P 时的自动发现与零开销跳过机制."""
+    from sixiwanzi_corpus.bilibili_client import SpaceVideoBrief
+    from sixiwanzi_corpus.ingest import ingest_from_up
+
+    db_file = tmp_path / "append_parts.db"
+    cfg = load_config(db_path=db_file)
+    db = CorpusDB(db_file)
+
+    class DynamicFakeBiliClient:
+        def __init__(self) -> None:
+            self.pages: List[VideoPageInfo] = [
+                VideoPageInfo(page=1, cid=1001, part_title="P1 上半场", duration_sec=1800),
+            ]
+            self.brief_duration_override: int | None = None
+            self.view_calls: int = 0
+
+        def list_series_videos(self, **kwargs: Any) -> List[SpaceVideoBrief]:
+            tot = (
+                self.brief_duration_override
+                if self.brief_duration_override is not None
+                else sum(p.duration_sec for p in self.pages)
+            )
+            return [
+                SpaceVideoBrief(
+                    bvid="BV1APPEND0001",
+                    title="【直播回放】追加分P测试",
+                    pub_ts=1764600000,
+                    pub_date="2026-12-01",
+                    duration_sec=tot,
+                    author="沐霂是MUMU呀",
+                    mid=1878154667,
+                )
+            ]
+
+        def get_video_info(self, bvid: str) -> VideoInfo:
+            self.view_calls += 1
+            return VideoInfo(
+                bvid=bvid,
+                aid=88888,
+                title="【直播回放】追加分P测试",
+                desc="测试简介",
+                up_uid=1878154667,
+                raw_up_name="沐霂是MUMU呀",
+                pub_ts=1764600000,
+                pub_date="2026-12-01",
+                duration_sec=sum(p.duration_sec for p in self.pages),
+                pages=list(self.pages),
+            )
+
+    fake = DynamicFakeBiliClient()
+
+    # 1. 首次抓取：仅 P1 存在，登记为 pending
+    s1 = ingest_from_up(db, cfg, "沐霂", limit=5, client=fake)  # type: ignore[arg-type]
+    assert s1.parts_registered == 1
+    assert fake.view_calls == 1
+    assert db.get_video("BV1APPEND0001", 1)["subtitle_status"] == "pending"
+
+    # 模拟 P1 已完成 Qwen3 转录
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE videos SET subtitle_status = 'ok', subtitle_lan = 'asr-qwen3-1.7b', line_count = 120 "
+            "WHERE bvid = 'BV1APPEND0001' AND page = 1"
+        )
+
+    # 2. 远端未追加分 P（总时长仍为 1800s）：秒跳过，不发 get_video_info 请求
+    s2 = ingest_from_up(db, cfg, "沐霂", limit=5, client=fake)  # type: ignore[arg-type]
+    assert s2.parts_registered == 0
+    assert s2.parts_skipped == 1
+    assert fake.view_calls == 1
+
+    # 3. 远端追加 P2（总时长 1800s -> 3600s）：自动检测总时长增长，复检并只登记 P2，P1 保持 ok 不变
+    fake.pages.append(VideoPageInfo(page=2, cid=1002, part_title="P2 下半场", duration_sec=1800))
+    logs: List[str] = []
+    s3 = ingest_from_up(db, cfg, "沐霂", limit=5, client=fake, progress_cb=logs.append)  # type: ignore[arg-type]
+    assert s3.parts_registered == 1
+    assert s3.parts_skipped == 1
+    assert fake.view_calls == 2
+    assert any("检测到远端总时长增加" in line for line in logs)
+    assert db.get_video("BV1APPEND0001", 1)["subtitle_status"] == "ok"
+    assert db.get_video("BV1APPEND0001", 1)["line_count"] == 120
+    assert db.get_video("BV1APPEND0001", 2)["subtitle_status"] == "pending"
+    assert db.get_video("BV1APPEND0001", 2)["duration_sec"] == 1800
+
+    # 模拟 P2 转录完成
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE videos SET subtitle_status = 'ok', subtitle_lan = 'asr-qwen3-1.7b', line_count = 95 "
+            "WHERE bvid = 'BV1APPEND0001' AND page = 2"
+        )
+
+    # 4. 补齐后再次拉取（总时长 3600s == 本地 3600s）：恢复零请求跳过
+    s4 = ingest_from_up(db, cfg, "沐霂", limit=5, client=fake)  # type: ignore[arg-type]
+    assert s4.parts_registered == 0
+    assert s4.parts_skipped == 1
+    assert fake.view_calls == 2
+
+    # 5. 若远端总时长反而变短（例如删剪旧分 P），不得触发死循环重复拉取
+    fake.brief_duration_override = 3000
+    s5 = ingest_from_up(db, cfg, "沐霂", limit=5, client=fake)  # type: ignore[arg-type]
+    assert s5.parts_registered == 0
+    assert s5.parts_skipped == 1
+    assert fake.view_calls == 2
+    fake.brief_duration_override = None
+
+    # 6. 直接通过 ingest_bvids(..., check_new_parts=True) 也能在无列表时长时发现追加的 P3
+    fake.pages.append(VideoPageInfo(page=3, cid=1003, part_title="P3 加班场", duration_sec=900))
+    s6 = ingest_bvids(db, cfg, ["BV1APPEND0001"], check_new_parts=True, client=fake)  # type: ignore[arg-type]
+    assert s6.parts_registered == 1
+    assert s6.parts_skipped == 2
+    assert fake.view_calls == 3
+    assert db.get_video("BV1APPEND0001", 1)["subtitle_status"] == "ok"
+    assert db.get_video("BV1APPEND0001", 2)["subtitle_status"] == "ok"
+    assert db.get_video("BV1APPEND0001", 3)["subtitle_status"] == "pending"
+
+
+def test_manual_backfill_community_video_chronological_and_admin_isolation(tmp_path: Path) -> None:
+    """验证主动补录民间录播入口：按投稿时间插入时间轴、全流程编排、不冲突现有增量与公网隔离."""
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+    from sixiwanzi_corpus.manual_backfill import (
+        backfill_manual_video,
+        extract_bvid,
+    )
+    from sixiwanzi_corpus.sync_delta import build_manifest, export_delta
+
+    # 1. URL / 裸 BV 解析校验
+    assert extract_bvid("BV1COMM000001") == "BV1COMM000001"
+    assert extract_bvid("https://www.bilibili.com/video/BV1COMM000001/?p=2&vd_source=abc") == "BV1COMM000001"
+    with pytest.raises(ValueError):
+        extract_bvid("https://www.bilibili.com/video/not_a_bvid")
+
+    db_file = tmp_path / "manual_backfill.db"
+    cfg = load_config(db_path=db_file)
+    db = CorpusDB(db_file)
+    db.init_db()
+
+    # 先写入一早一晚两场官方录播（2026-11-20 与 2026-11-26）
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OFF000001",
+            page=1,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="【直播回放】官方较早场",
+            pub_date="2026-11-20",
+            pub_ts=1763640000,
+            duration_sec=3600,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OFF000001",
+                page=1,
+                pub_date="2026-11-20",
+                start_sec=10.0,
+                end_sec=13.0,
+                content="补录时间轴检验早场",
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+        ],
+    )
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OFF000002",
+            page=1,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="【直播回放】官方较晚场",
+            pub_date="2026-11-26",
+            pub_ts=1764158400,
+            duration_sec=3600,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OFF000002",
+                page=1,
+                pub_date="2026-11-26",
+                start_sec=10.0,
+                end_sec=13.0,
+                content="补录时间轴检验晚场",
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+        ],
+    )
+
+    # 模拟民间录播组上传的一场官方缺失录播（投稿时间 2026-11-23）
+    class FakeCommunityBili:
+        def get_video_info(self, bvid: str) -> VideoInfo:
+            return VideoInfo(
+                bvid=bvid,
+                aid=77777,
+                title="【民间录播】2026.11.23 沐霂未上传场补档",
+                desc="粉丝录播补档",
+                up_uid=99999999,
+                raw_up_name="四禧民间录播组",
+                pub_ts=1763899200,
+                pub_date="2026-11-23",
+                duration_sec=5400,
+                pages=[
+                    VideoPageInfo(page=1, cid=55501, part_title="全场录播", duration_sec=5400),
+                ],
+            )
+
+    fake_bili = FakeCommunityBili()
+
+    # 2. 民间投稿未指定归属成员时，应明确报错防止污染成员列表
+    with pytest.raises(ValueError, match="归属成员"):
+        backfill_manual_video(
+            db,
+            cfg,
+            "https://www.bilibili.com/video/BV1COMM000001/",
+            register_only=True,
+            client=fake_bili,  # type: ignore[arg-type]
+        )
+
+    # 3. 指定成员别名（大沐博士 -> 沐霂）执行完整补录（模拟 Qwen3 + 声纹回调）
+    def fake_qwen(bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
+        rec = db.get_video(bvid, 1)
+        assert rec is not None
+        assert rec["up_name"] == "沐霂"
+        assert rec["pub_date"] == "2026-11-23"
+        db.save_video_and_subtitles(
+            VideoRecord(
+                bvid=bvid,
+                page=1,
+                cid=55501,
+                up_uid=99999999,
+                up_name=rec["up_name"],
+                raw_up_name=rec["raw_up_name"],
+                title=rec["title"],
+                part_title=rec["part_title"],
+                pub_date=rec["pub_date"],
+                pub_ts=int(rec["pub_ts"]),
+                duration_sec=5400,
+                subtitle_lan="asr-qwen3-1.7b",
+                subtitle_status="ok",
+                voiceprint_status="none",
+                extra_meta=rec["extra_meta"],
+            ),
+            [
+                SubtitleRow(
+                    up_name=rec["up_name"],
+                    bvid=bvid,
+                    page=1,
+                    pub_date=rec["pub_date"],
+                    start_sec=20.0,
+                    end_sec=23.5,
+                    content="补录时间轴检验民间中场沐沐来啦",
+                    source="qwen3_asr",
+                )
+            ],
+            replace_existing=True,
+        )
+        return {"ran": True, "returncode": 0}
+
+    def fake_sv(bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
+        win = SearchService(db).get_subtitle_window(bvid, 1)
+        sid = win["items"][0]["id"]
+        db.update_part_voiceprint_scores(bvid, 1, [(sid, "host", 0.78, "沐霂")], status="done")
+        return {"ran": True, "parts_scored": 1, "parts_failed": 0}
+
+    res = backfill_manual_video(
+        db,
+        cfg,
+        "https://www.bilibili.com/video/BV1COMM000001/?vd_source=xyz",
+        up_name="大沐博士",
+        note="官方未上传，民间补档",
+        client=fake_bili,  # type: ignore[arg-type]
+        qwen_runner=fake_qwen,
+        voiceprint_runner=fake_sv,
+    )
+    assert res["status"] == "ok"
+    assert res["bvid"] == "BV1COMM000001"
+    assert res["up_name"] == "沐霂"
+    assert res["raw_up_name"] == "四禧民间录播组"
+    assert res["community_upload"] is True
+    assert res["pub_date"] == "2026-11-23"
+    assert res["parts"][0]["subtitle_status"] == "ok"
+    assert res["parts"][0]["voiceprint_status"] == "done"
+    assert res["parts"][0]["ingest_origin"] == "manual_backfill"
+
+    # 4. 校验按投稿时间准确插入时间轴（2026-11-26 -> 2026-11-23 -> 2026-11-20），且词表纠错已将 沐沐 -> 沐霂
+    svc = SearchService(db)
+    hits_desc = svc.search(SearchQuery(q="补录时间轴检验", up_names=["沐霂"], sort="date_desc"))
+    assert [it["bvid"] for it in hits_desc["items"]] == ["BV1OFF000002", "BV1COMM000001", "BV1OFF000001"]
+    assert [it["pub_date"] for it in hits_desc["items"]] == ["2026-11-26", "2026-11-23", "2026-11-20"]
+    assert "沐霂来啦" in hits_desc["items"][1]["content"]
+
+    # 5. 校验增量热同步可自动感知并打包该民间补录视频
+    delta_file = tmp_path / "manual_delta.json.gz"
+    cloud_db = CorpusDB(tmp_path / "cloud_manual.db")
+    cloud_db.init_db()
+    exp = export_delta(db, build_manifest(cloud_db), delta_file)
+    assert exp["parts_new"] == 3
+
+    # 6. register_only + 可选日期覆写校验
+    res_reg = backfill_manual_video(
+        db,
+        cfg,
+        "BV1COMM000002",
+        up_name="沐霂",
+        pub_date_override="2025-05-01",
+        register_only=True,
+        client=fake_bili,  # type: ignore[arg-type]
+    )
+    assert res_reg["register_only"] is True
+    assert res_reg["qwen3"]["ran"] is False
+    assert res_reg["pub_date"] == "2025-05-01"
+    v2 = db.get_video("BV1COMM000002", 1)
+    assert v2["subtitle_status"] == "pending"
+    meta2 = json.loads(v2["extra_meta"])
+    assert meta2["orig_pub_date"] == "2026-11-23"
+
+    # 7. 公私路由隔离校验：公网只读模式严禁暴露 /api/v1/admin/videos/backfill
+    pub_client = TestClient(create_app(db_path=db_file, enable_admin=False))
+    assert pub_client.post(
+        "/api/v1/admin/videos/backfill", json={"video": "BV1COMM000001", "up_name": "沐霂"}
+    ).status_code == 404
+    assert pub_client.get("/api/v1/admin/videos/backfill/status").status_code == 404
+
+    loc_client = TestClient(create_app(db_path=db_file, enable_admin=True))
+    assert loc_client.get("/api/v1/admin/videos/backfill/status").status_code == 200
+    assert loc_client.post(
+        "/api/v1/admin/videos/backfill", json={"video": "not-valid-bvid", "up_name": "沐霂"}
+    ).status_code == 400
+    assert loc_client.post(
+        "/api/v1/admin/videos/backfill", json={"video": "BV1COMM000001", "up_name": "不存在成员"}
+    ).status_code == 400
+
+
+def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_path: Path) -> None:
+    """验证隔离缓存库增量机制：中间态绝不污染主库、严格门禁原子合入、暂停后下次同步自动合并续跑."""
+    from sixiwanzi_corpus.bilibili_client import SpaceVideoBrief
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+    from sixiwanzi_corpus.incremental_staging import (
+        commit_completed_from_cache,
+        get_cache_queue_stats,
+        stage_incremental_from_ups,
+    )
+
+    main_db = CorpusDB(tmp_path / "main.db")
+    cache_db = CorpusDB(tmp_path / "cache.db")
+    cfg = load_config(db_path=main_db.db_path)
+    main_db.init_db()
+    cache_db.init_db()
+
+    # 主库已有 1 场旧回放（BV1OLD000001 P1 ok, 1800s）
+    main_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OLD000001",
+            page=1,
+            cid=101,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="【直播回放】旧场次",
+            pub_date="2026-11-28",
+            pub_ts=1764330000,
+            duration_sec=1800,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OLD000001",
+                page=1,
+                pub_date="2026-11-28",
+                start_sec=5.0,
+                end_sec=8.0,
+                content="主库原有稳定字幕",
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+        ],
+    )
+
+    class FakeStageBili:
+        def __init__(self) -> None:
+            # BV1OLD000001 追加了 P2 (1200s)；BV1NEW000001 有 P1 (1500s) + P2 (10s 碎片) + P3 (1600s)
+            self.videos: Dict[str, List[VideoPageInfo]] = {
+                "BV1OLD000001": [
+                    VideoPageInfo(page=1, cid=101, part_title="P1", duration_sec=1800),
+                    VideoPageInfo(page=2, cid=102, part_title="P2 追加场", duration_sec=1200),
+                ],
+                "BV1NEW000001": [
+                    VideoPageInfo(page=1, cid=201, part_title="P1 上半场", duration_sec=1500),
+                    VideoPageInfo(page=2, cid=202, part_title="P2 短碎片", duration_sec=10),
+                    VideoPageInfo(page=3, cid=203, part_title="P3 下半场", duration_sec=1600),
+                ],
+            }
+            self.pub_dates: Dict[str, Tuple[str, int]] = {
+                "BV1OLD000001": ("2026-11-28", 1764330000),
+                "BV1NEW000001": ("2026-12-01", 1764589200),
+            }
+
+        def list_series_videos(self, **kwargs: Any) -> List[SpaceVideoBrief]:
+            out: List[SpaceVideoBrief] = []
+            for bvid, pages in self.videos.items():
+                pd, pts = self.pub_dates[bvid]
+                out.append(
+                    SpaceVideoBrief(
+                        bvid=bvid,
+                        title=f"回放 {bvid}",
+                        pub_ts=pts,
+                        pub_date=pd,
+                        duration_sec=sum(p.duration_sec for p in pages),
+                        author="沐霂是MUMU呀",
+                        mid=1878154667,
+                    )
+                )
+            return out
+
+        def get_video_info(self, bvid: str) -> VideoInfo:
+            pages = self.videos[bvid]
+            pd, pts = self.pub_dates[bvid]
+            return VideoInfo(
+                bvid=bvid,
+                aid=12345,
+                title=f"回放 {bvid}",
+                desc="",
+                up_uid=1878154667,
+                raw_up_name="沐霂是MUMU呀",
+                pub_ts=pts,
+                pub_date=pd,
+                duration_sec=sum(p.duration_sec for p in pages),
+                pages=list(pages),
+            )
+
+    fake = FakeStageBili()
+
+    # 1. 阶段 1 增量发现：只写入缓存库，主库严格零写入
+    st1 = stage_incremental_from_ups(main_db, cache_db, cfg, targets=["沐霂"], limit=10, client=fake)  # type: ignore[arg-type]
+    assert st1["parts_staged_pending"] == 3  # BV1OLD P2 + BV1NEW P1 + BV1NEW P3
+    assert st1["parts_staged_short"] == 1    # BV1NEW P2 (<15s)
+    assert main_db.get_stats()["video_parts_total"] == 1  # 主库纹丝不动！
+    assert cache_db.get_stats()["video_parts_total"] == 4
+
+    q1 = get_cache_queue_stats(cache_db)
+    assert q1["pending_asr_parts"] == 3
+    assert q1["ready_to_commit_terminal_parts"] == 1
+    assert q1["has_gpu_work"] is True
+
+    # 2. 模拟「中途暂停」后的中间态：
+    #    - BV1OLD P2：已完成 Qwen3 + 声纹 done（彻底完工）
+    #    - BV1NEW P1：仅完成 Qwen3，声纹还是 none（中间态，绝不能合入主库！）
+    #    - BV1NEW P3：仍为 pending（中间态，绝不能合入主库！）
+    cache_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OLD000001",
+            page=2,
+            cid=102,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="回放 BV1OLD000001",
+            pub_date="2026-11-28",
+            pub_ts=1764330000,
+            duration_sec=1200,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OLD000001",
+                page=2,
+                pub_date="2026-11-28",
+                start_sec=12.0,
+                end_sec=15.0,
+                content="缓存库原子合入验证句子",
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+                speaker_sim=0.77,
+            )
+        ],
+        replace_existing=True,
+    )
+    cache_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1NEW000001",
+            page=1,
+            cid=201,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="回放 BV1NEW000001",
+            pub_date="2026-12-01",
+            pub_ts=1764589200,
+            duration_sec=1500,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="none",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1NEW000001",
+                page=1,
+                pub_date="2026-12-01",
+                start_sec=10.0,
+                end_sec=13.0,
+                content="未完成声纹中间态不得进入主库",
+                source="qwen3_asr",
+            )
+        ],
+        replace_existing=True,
+    )
+
+    # 3. 严格门禁合入：仅 BV1OLD P2 (ok+done) 与 BV1NEW P2 (<15s 终态) 合入主库；
+    #    未完成声纹的 BV1NEW P1 与 pending 的 BV1NEW P3 严禁进入主库，继续留在缓存库
+    c1 = commit_completed_from_cache(main_db, cache_db, optimize_main=True)
+    assert c1["committed_ok_parts"] == 1
+    assert c1["committed_terminal_parts"] == 1
+    assert c1["committed_subtitles"] == 1
+    assert main_db.get_video("BV1OLD000001", 2)["subtitle_status"] == "ok"
+    assert main_db.get_video("BV1OLD000001", 2)["voiceprint_status"] == "done"
+    assert main_db.get_video("BV1NEW000001", 2)["subtitle_status"] == "no_subtitle"
+    assert main_db.get_video("BV1NEW000001", 1) is None
+    assert main_db.get_video("BV1NEW000001", 3) is None
+
+    # 主库 FTS5 可立刻搜到已合入的 BV1OLD P2，且绝不会搜到未完成声纹的 BV1NEW P1
+    svc_main = SearchService(main_db)
+    assert svc_main.search(SearchQuery(q="缓存库原子合入验证"))["pagination"]["total"] == 1
+    assert svc_main.search(SearchQuery(q="未完成声纹中间态"))["pagination"]["total"] == 0
+
+    # 4. 下次定时同步：远端又新增 BV1NEW000002；缓存库中 BV1NEW P1 的已转录成果应被保留（不重复转录），
+    #    BV1NEW P3 与新发现的 BV1NEW000002 合并入队
+    fake.videos["BV1NEW000002"] = [VideoPageInfo(page=1, cid=301, part_title="P1", duration_sec=2000)]
+    fake.pub_dates["BV1NEW000002"] = ("2026-12-03", 1764762000)
+    st2 = stage_incremental_from_ups(main_db, cache_db, cfg, targets=["沐霂"], limit=10, client=fake)  # type: ignore[arg-type]
+    assert st2["parts_staged_pending"] == 1  # 仅新增 BV1NEW000002 P1
+    assert cache_db.get_video("BV1NEW000001", 1)["subtitle_status"] == "ok"  # 保留上次已转录结果
+    assert cache_db.get_video("BV1NEW000001", 3)["subtitle_status"] == "pending"
+    q2 = get_cache_queue_stats(cache_db)
+    assert q2["pending_asr_parts"] == 2  # BV1NEW000001 P3 + BV1NEW000002 P1
+    assert q2["pending_sv_parts"] == 1   # BV1NEW000001 P1
+
+    # 5. 模拟把剩余分 P 全部补齐（含硬保护校验：即便缓存库强行塞入主库已有 ok 分 P，也不得覆盖主库）
+    with cache_db.session() as conn:
+        conn.execute(
+            "UPDATE videos SET voiceprint_status = 'done' WHERE bvid = 'BV1NEW000001' AND page = 1"
+        )
+    for b, p in (("BV1NEW000001", 3), ("BV1NEW000002", 1)):
+        cache_db.save_video_and_subtitles(
+            VideoRecord(
+                bvid=b,
+                page=p,
+                up_uid=1878154667,
+                up_name="沐霂",
+                title=f"回放 {b}",
+                pub_date="2026-12-03",
+                pub_ts=1764762000,
+                duration_sec=1600,
+                subtitle_lan="asr-qwen3-1.7b",
+                subtitle_status="ok",
+                voiceprint_status="done",
+            ),
+            [
+                SubtitleRow(
+                    up_name="沐霂",
+                    bvid=b,
+                    page=p,
+                    pub_date="2026-12-03",
+                    start_sec=1.0,
+                    end_sec=4.0,
+                    content=f"合并续跑完成 {b} P{p}",
+                    source="qwen3_asr",
+                    speaker_label="host",
+                    speaker_name="沐霂",
+                )
+            ],
+            replace_existing=True,
+        )
+    # 故意向缓存库写入一个与主库已有 ok 冲突的分 P，验证硬保护不覆盖主库原文
+    cache_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OLD000001",
+            page=1,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="恶意覆盖测试",
+            pub_date="2026-11-28",
+            duration_sec=1800,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OLD000001",
+                page=1,
+                pub_date="2026-11-28",
+                start_sec=5.0,
+                end_sec=8.0,
+                content="绝不应该覆盖主库原有字幕",
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+        ],
+        replace_existing=True,
+    )
+
+    c2 = commit_completed_from_cache(main_db, cache_db, optimize_main=True)
+    assert c2["committed_ok_parts"] == 3
+    assert c2["skipped_existing_ok"] == 1
+    assert c2["cache_remaining"]["cache_total_parts"] == 0
+    assert svc_main.search(SearchQuery(q="主库原有稳定字幕"))["pagination"]["total"] == 1
+    assert svc_main.search(SearchQuery(q="绝不应该覆盖主库原有字幕"))["pagination"]["total"] == 0
+    assert svc_main.search(SearchQuery(q="合并续跑完成"))["pagination"]["total"] == 2

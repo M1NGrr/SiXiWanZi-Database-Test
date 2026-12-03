@@ -36,6 +36,8 @@ def ingest_bvids(
     up_name_override: Optional[str] = None,
     pages_filter: Optional[Sequence[int]] = None,
     force: bool = False,
+    expected_durations: Optional[Dict[str, int]] = None,
+    check_new_parts: bool = False,
     cooldown_every: int = 30,
     cooldown_sec: float = 8.0,
     client: Optional[BilibiliClient] = None,
@@ -68,15 +70,27 @@ def ingest_bvids(
                 continue
             summary.videos_seen += 1
 
-            # 断点续抓秒级预判：整部视频全部分 P 均已转录或无有效人声时直接跳过，不发任何 HTTP 请求
-            if (
-                not force
-                and page_allow is None
-                and db.is_bvid_completed(bvid, allow_no_subtitle=True)
-            ):
-                summary.parts_skipped += 1
-                emit(f"[{idx}/{total_bvids}] 已完整入库，跳过网络请求: {bvid}")
-                continue
+            # 断点续抓秒级预判：整部视频全部分 P 均已转录或无有效人声，且远端总时长未增长时直接跳过
+            exp_dur = (
+                int(expected_durations[bvid])
+                if expected_durations and bvid in expected_durations and expected_durations[bvid]
+                else None
+            )
+            if not force and page_allow is None and not check_new_parts:
+                if db.is_bvid_completed(
+                    bvid,
+                    allow_no_subtitle=True,
+                    expected_total_duration=exp_dur,
+                ):
+                    summary.parts_skipped += 1
+                    emit(f"[{idx}/{total_bvids}] 已完整入库，跳过网络请求: {bvid}")
+                    continue
+                if exp_dur is not None and db.is_bvid_completed(bvid, allow_no_subtitle=True):
+                    local_dur = db.get_bvid_total_duration(bvid)
+                    emit(
+                        f"[{idx}/{total_bvids}] 检测到远端总时长增加 "
+                        f"({local_dur}s -> {exp_dur}s)，复检同 BV 新增分 P: {bvid}"
+                    )
 
             if cooldown_every > 0 and fetched_network_videos > 0 and fetched_network_videos % cooldown_every == 0:
                 emit(f"[限速冷却] 已连续抓取 {fetched_network_videos} 场，休息 {cooldown_sec:.0f} 秒降低风控风险...")
@@ -163,6 +177,8 @@ def ingest_from_up(
     since_date: Optional[str] = None,
     until_date: Optional[str] = None,
     force: bool = False,
+    check_new_parts: bool = False,
+    client: Optional[BilibiliClient] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> IngestSummary:
     """按 UP 主简称或 UID 拉取「直播回放」合集/系列并登记待 Qwen3 转录分 P.
@@ -188,12 +204,14 @@ def ingest_from_up(
         if progress_cb:
             progress_cb(msg)
 
-    with BilibiliClient(
+    own_client = client is None
+    bili = client or BilibiliClient(
         cookie=config.bilibili_cookie,
         delay=config.request_delay,
         jitter=config.request_jitter,
         max_retries=config.max_retries,
-    ) as bili:
+    )
+    try:
         if source == "series" or (source == "auto" and eff_series_id is not None):
             if eff_series_id is None:
                 raise ValueError(f"{up_name} 未配置 replay_series_id，请通过 --series-id 指定")
@@ -231,6 +249,11 @@ def ingest_from_up(
         if title_contains:
             briefs = [b for b in briefs if title_contains in b.title]
         bvids = [b.bvid for b in briefs if b.bvid]
+        expected_durations = {
+            b.bvid: int(b.duration_sec)
+            for b in briefs
+            if b.bvid and int(b.duration_sec or 0) > 0
+        }
         emit(f"[{up_name}] 获取到 {len(bvids)} 个回放视频，开始登记分 P 元信息...")
         return ingest_bvids(
             db,
@@ -238,9 +261,14 @@ def ingest_from_up(
             bvids,
             up_name_override=up_name,
             force=force,
+            expected_durations=expected_durations,
+            check_new_parts=check_new_parts,
             client=bili,
             progress_cb=progress_cb,
         )
+    finally:
+        if own_client:
+            bili.close()
 
 
 def ingest_local_file(

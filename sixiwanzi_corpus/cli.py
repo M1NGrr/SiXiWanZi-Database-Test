@@ -18,6 +18,7 @@ from .clip_planner import plan_clip_job
 from .config import load_config, save_cookie_to_env
 from .db import CorpusDB
 from .ingest import ingest_bvids, ingest_from_up, ingest_local_file, seed_demo_data
+from .manual_backfill import backfill_manual_video
 from .normalizer import run_corpus_normalization
 from .search import SearchQuery, SearchService
 from .sync_delta import apply_delta, build_manifest, export_delta
@@ -129,10 +130,40 @@ def cmd_ingest_bvid(args: argparse.Namespace) -> int:
         up_name_override=args.up_name,
         pages_filter=pages,
         force=args.force,
+        check_new_parts=args.check_new_parts,
         progress_cb=lambda m: print(m, flush=True),
     )
     _print_json(summary.__dict__)
     return 0 if summary.parts_failed == 0 else 1
+
+
+def cmd_backfill_video(args: argparse.Namespace) -> int:
+    """主动补录单个视频（支持民间录播/未进官方回放列表的视频，按投稿时间插入转录库）."""
+    cfg = load_config(db_path=args.db, cookie=args.cookie)
+    db = CorpusDB(cfg.db_path)
+    pages = [int(p) for p in args.pages.split(",") if p.strip()] if args.pages else None
+    try:
+        res = backfill_manual_video(
+            db,
+            cfg,
+            args.video,
+            up_name=args.up,
+            pages_filter=pages,
+            pub_date_override=args.pub_date,
+            title_override=args.title,
+            note=args.note or "",
+            register_only=args.register_only,
+            skip_voiceprint=args.skip_voiceprint,
+            skip_normalize=args.skip_normalize,
+            skip_optimize=args.skip_optimize,
+            force=args.force,
+            progress_cb=lambda m: print(m, flush=True),
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    _print_json(res)
+    return 0 if res.get("status") == "ok" else 1
 
 
 def cmd_ingest_up(args: argparse.Namespace) -> int:
@@ -161,6 +192,7 @@ def cmd_ingest_up(args: argparse.Namespace) -> int:
                 since_date=args.since,
                 until_date=args.until,
                 force=args.force,
+                check_new_parts=args.check_new_parts,
                 progress_cb=lambda m: print(m, flush=True),
             )
             overall.append({"target": target, **summary.__dict__})
@@ -450,7 +482,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_bvid.add_argument("--pages", default=None, help="仅抓取指定分 P（逗号分隔，如 1,2）")
     p_bvid.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
     p_bvid.add_argument("--force", action="store_true", help="强制刷新分 P 元信息并重新标记待转录")
+    p_bvid.add_argument("--check-new-parts", action="store_true", help="复检远端分 P 列表以发现同 BV 追加的新分 P（跳过已登记分 P）")
     p_bvid.set_defaults(func=cmd_ingest_bvid)
+
+    p_bfv = sub.add_parser(
+        "backfill-video",
+        help="主动补录单个视频（含民间录播/未进官方回放列表的视频，按投稿时间插入并一键转录/声纹/纠错）",
+    )
+    p_bfv.add_argument("video", help="B 站 BV 号或完整视频链接")
+    p_bfv.add_argument("--up", default=None, help="归属成员简称/别名/UID（沐霂/又一/恬豆/梨安；民间录播必填）")
+    p_bfv.add_argument("--pages", default=None, help="可选：仅补录指定分 P（逗号分隔，如 1,2）")
+    p_bfv.add_argument("--pub-date", default=None, help="可选：覆写日期 YYYY-MM-DD（默认按视频投稿时间）")
+    p_bfv.add_argument("--title", default=None, help="可选：自定义标题（默认使用 B 站原标题）")
+    p_bfv.add_argument("--note", default="", help="可选：补录备注（写入 extra_meta.backfill_note）")
+    p_bfv.add_argument("--register-only", action="store_true", help="仅按投稿时间登记为 pending，不立即跑 GPU 转录")
+    p_bfv.add_argument("--skip-voiceprint", action="store_true", help="转录后跳过声纹打分")
+    p_bfv.add_argument("--skip-normalize", action="store_true", help="转录后跳过专有名词纠错")
+    p_bfv.add_argument("--skip-optimize", action="store_true", help="完成后跳过 FTS5 索引优化")
+    p_bfv.add_argument("--force", action="store_true", help="强制重新转录与打分已有分 P")
+    p_bfv.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
+    p_bfv.set_defaults(func=cmd_backfill_video)
 
     p_up = sub.add_parser("ingest-up", help="按 UP 主「直播回放」合集/列表抓取元信息并登记待 Qwen3 转录")
     p_up.add_argument("up", help="UP 简称（沐霂/又一/恬豆/梨安）、UID 或 all")
@@ -464,6 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--until", default=None, help="截止发布日期 YYYY-MM-DD")
     p_up.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
     p_up.add_argument("--force", action="store_true", help="强制刷新已有分 P 元信息并重新标记待转录")
+    p_up.add_argument("--check-new-parts", action="store_true", help="忽略总时长预判，强制复检清单内所有 BV 的远端分 P 列表（默认已自动按总时长增长检测追加分 P）")
     p_up.set_defaults(func=cmd_ingest_up)
 
     p_loc = sub.add_parser("ingest-local", help="导入本地 JSON 或 SRT 字幕文件")

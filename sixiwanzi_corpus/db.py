@@ -142,15 +142,36 @@ class CorpusDB:
             ).fetchone()
             return bool(row and row["subtitle_status"] == "ok")
 
-    def is_bvid_completed(self, bvid: str, *, allow_no_subtitle: bool = True) -> bool:
-        """判断某个 BV 号是否已完整入库（避免断点续抓时重复请求 /x/web-interface/view）."""
+    def get_bvid_total_duration(self, bvid: str) -> int:
+        """返回该 BV 号在本地库中所有已登记分 P 的总时长（秒）."""
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(duration_sec), 0) AS total_dur FROM videos WHERE bvid = ?",
+                (bvid,),
+            ).fetchone()
+            return int(row["total_dur"] or 0) if row else 0
+
+    def is_bvid_completed(
+        self,
+        bvid: str,
+        *,
+        allow_no_subtitle: bool = True,
+        expected_total_duration: Optional[int] = None,
+        duration_tolerance_sec: int = 2,
+    ) -> bool:
+        """判断某个 BV 号是否已完整入库（避免断点续抓时重复请求 /x/web-interface/view）.
+
+        若传入远端视频总时长 expected_total_duration 且明显大于本地已登记分 P 总时长，
+        则认为远端可能追加了新分 P，返回 False 以触发详情复检。
+        """
         done_statuses = ("ok", "no_subtitle", "asr_empty") if allow_no_subtitle else ("ok", "asr_empty")
         placeholders = ",".join("?" for _ in done_statuses)
         with self.session() as conn:
             row = conn.execute(
                 f"""
                 SELECT COUNT(*) AS total,
-                       SUM(CASE WHEN subtitle_status IN ({placeholders}) THEN 1 ELSE 0 END) AS done
+                       SUM(CASE WHEN subtitle_status IN ({placeholders}) THEN 1 ELSE 0 END) AS done,
+                       COALESCE(SUM(duration_sec), 0) AS total_dur
                   FROM videos
                  WHERE bvid = ?
                 """,
@@ -158,7 +179,17 @@ class CorpusDB:
             ).fetchone()
             total = int(row["total"] or 0)
             done = int(row["done"] or 0)
-            return total > 0 and total == done
+            if total <= 0 or total != done:
+                return False
+            local_dur = int(row["total_dur"] or 0)
+            if (
+                expected_total_duration is not None
+                and expected_total_duration > 0
+                and local_dur > 0
+                and expected_total_duration > local_dur + max(0, int(duration_tolerance_sec))
+            ):
+                return False
+            return True
 
     def list_retry_bvids(self, include_no_subtitle: bool = False) -> List[str]:
         """查询需要重试元信息抓取的失败 BV 号列表."""
