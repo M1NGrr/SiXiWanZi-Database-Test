@@ -1,4 +1,4 @@
-"""全库只读拼音/近音错词自动挖掘脚本（WAL 只读模式，可与后台写入安全并发）.
+r"""全库只读拼音/近音错词自动挖掘脚本（WAL 只读模式，可与后台写入安全并发）.
 
 用法：
   .\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15

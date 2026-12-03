@@ -303,6 +303,10 @@ def test_domain_normalization_and_fuzzy_search(tmp_path: Path) -> None:
     assert apply_domain_corrections("左右神经没问题，右神厉害，先定个小目标，吃甜豆，看李安电影，再看李安不迷路直播！") == (
         "左右神经没问题，又神厉害，先定个小目标，吃甜豆，看李安电影，再看梨安不迷路直播！"
     )
+    # v1.3 规则与边界保护校验：友神/男友神仙、提度、甜豆宝/甜豆宝宝、苏苏有/酥酥有
+    assert apply_domain_corrections("问友神和男友神仙，续费提度，甜豆宝与甜豆宝宝，苏苏有和酥酥有都来了！") == (
+        "问又神和男友神仙，续费提督，恬豆包与甜豆宝宝，酥酥又和酥酥又都来了！"
+    )
 
     # 2. 同音模糊查询表达式校验
     expr, expanded = build_fuzzy_fts_query("四禧丸子", fuzzy=True)
