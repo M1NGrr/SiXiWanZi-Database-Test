@@ -32,10 +32,13 @@ from sixiwanzi_corpus.normalizer import (
     append_literal_replace_rule,
     delete_fuzzy_group,
     delete_replace_rule,
+    extract_manual_edit_candidates,
     get_correction_rules,
+    ignore_edit_candidate,
     preview_literal_replace_rule,
     preview_replace_rule,
     run_corpus_normalization,
+    unignore_edit_candidate,
     update_fuzzy_group,
     upsert_replace_rule,
 )
@@ -138,6 +141,12 @@ class NormalizeRunRequest(BaseModel):
 
 class FuzzyGroupRequest(BaseModel):
     terms: List[str] = Field(..., min_length=2, description="同音/别称模糊搜索词组（至少 2 个词条）")
+
+
+class CandidateIgnoreRequest(BaseModel):
+    wrong_term: str = Field(..., min_length=1, max_length=60, description="候选原错词")
+    right_term: str = Field(..., min_length=1, max_length=60, description="候选目标词")
+    reason: str = Field(default="", max_length=200, description="可选忽略原因")
 
 
 def _normalize_cookie_input(raw: str) -> str:
@@ -681,5 +690,42 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
             return delete_fuzzy_group(group_index, rules_path=eff_rules_path)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @router.get("/rules/candidates", summary="从人工改字历史自动 diff 提炼高频错词候选池")
+    def list_rule_candidates(
+        min_edits: int = Query(default=1, ge=1, le=100),
+        include_single_char: bool = Query(default=False),
+        include_existing: bool = Query(default=False),
+        include_ignored: bool = Query(default=False),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> Dict[str, Any]:
+        return extract_manual_edit_candidates(
+            db,
+            rules_path=eff_rules_path,
+            min_edits=min_edits,
+            include_single_char=include_single_char,
+            include_existing=include_existing,
+            include_ignored=include_ignored,
+            count_corpus_hits=True,
+            max_candidates=limit,
+        )
+
+    @router.post("/rules/candidates/ignore", summary="忽略一对人工改字候选（不再在候选池提醒）")
+    def ignore_rule_candidate_endpoint(body: CandidateIgnoreRequest) -> Dict[str, Any]:
+        try:
+            return ignore_edit_candidate(
+                body.wrong_term, body.right_term, reason=body.reason, rules_path=eff_rules_path
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/rules/candidates/unignore", summary="恢复一对被忽略的人工改字候选")
+    def unignore_rule_candidate_endpoint(body: CandidateIgnoreRequest) -> Dict[str, Any]:
+        try:
+            return unignore_edit_candidate(
+                body.wrong_term, body.right_term, rules_path=eff_rules_path
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     return router

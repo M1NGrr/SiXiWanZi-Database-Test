@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import difflib
 import json
+import os
 import re
 import sqlite3
+import tempfile
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
-import os
-import tempfile
 
 from .config import PROJECT_ROOT
 from .db import CorpusDB
@@ -20,6 +22,12 @@ from .tokenizer import build_fts_query, tokenize_for_fts, tokenize_list
 DEFAULT_RULES_PATH = PROJECT_ROOT / "config" / "correction_rules.json"
 ProgressCallback = Callable[[str], None]
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_REVERT_ID_RE = re.compile(r"#(\d+)")
+_PUNCT_STRIP_CHARS = " \t\r\n，。！？、；：,.!?;:\"'“”‘’（）()【】[]《》<>~～…—-"
+_NON_WORD_BOUNDARY_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]《》<>~～…—-]+")
+_CN_EDGE_STOPCHARS = frozenset(
+    "的得地了呢啊呀吧吗哦嗯哈呵嘻嘿哇哎诶是在有和与跟把被给让对从到就也都还很太最这那哪我你他她它来去说看听做作想会能要可不没"
+)
 
 
 @dataclass(frozen=True)
@@ -1089,3 +1097,551 @@ def delete_fuzzy_group(
     raw["fuzzy_groups"] = groups
     _save_raw_rules(raw, rules_path)
     return {"status": "deleted", "index": group_index, "removed": removed}
+
+
+def _clean_ignored_candidates_list(raw: Dict[str, Any]) -> List[Dict[str, str]]:
+    items: List[Dict[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for it in raw.get("ignored_candidates") or []:
+        if not isinstance(it, dict):
+            continue
+        w = str(it.get("wrong") or "").strip()
+        r = str(it.get("right") or "").strip()
+        if not w or not r or (w, r) in seen:
+            continue
+        seen.add((w, r))
+        entry: Dict[str, str] = {"wrong": w, "right": r}
+        reason = str(it.get("reason") or "").strip()
+        if reason:
+            entry["reason"] = reason
+        items.append(entry)
+    return items
+
+
+def ignore_edit_candidate(
+    wrong_term: str,
+    right_term: str,
+    *,
+    reason: str = "",
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    """将一对人工改字候选加入忽略名单（避免在错词候选池重复提醒）."""
+    w = (wrong_term or "").strip()
+    r = (right_term or "").strip()
+    if not w or not r:
+        raise ValueError("原错词与目标词均不能为空")
+    raw = _load_raw_rules(rules_path)
+    items = _clean_ignored_candidates_list(raw)
+    for it in items:
+        if it["wrong"] == w and it["right"] == r:
+            return {"status": "exists", "wrong": w, "right": r}
+    entry: Dict[str, str] = {"wrong": w, "right": r}
+    if reason and reason.strip():
+        entry["reason"] = reason.strip()[:200]
+    items.append(entry)
+    raw["ignored_candidates"] = items
+    _save_raw_rules(raw, rules_path)
+    return {"status": "ignored", "wrong": w, "right": r}
+
+
+def unignore_edit_candidate(
+    wrong_term: str,
+    right_term: str,
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    """从忽略名单恢复一对人工改字候选."""
+    w = (wrong_term or "").strip()
+    r = (right_term or "").strip()
+    if not w or not r:
+        raise ValueError("原错词与目标词均不能为空")
+    raw = _load_raw_rules(rules_path)
+    items = _clean_ignored_candidates_list(raw)
+    next_items = [it for it in items if not (it["wrong"] == w and it["right"] == r)]
+    if len(next_items) == len(items):
+        return {"status": "not_found", "wrong": w, "right": r}
+    if next_items:
+        raw["ignored_candidates"] = next_items
+    else:
+        raw.pop("ignored_candidates", None)
+    _save_raw_rules(raw, rules_path)
+    return {"status": "restored", "wrong": w, "right": r}
+
+
+def _strip_pair_edge_punct(wrong: str, right: str) -> Tuple[str, str]:
+    w = wrong.strip(_PUNCT_STRIP_CHARS)
+    r = right.strip(_PUNCT_STRIP_CHARS)
+    return w, r
+
+
+def _clean_context_side(text: str, *, from_left: bool, max_len: int = 6) -> str:
+    if not text:
+        return ""
+    if from_left:
+        parts = _NON_WORD_BOUNDARY_RE.split(text)
+        seg = parts[-1] if parts else ""
+        return seg[-max_len:]
+    parts = _NON_WORD_BOUNDARY_RE.split(text)
+    seg = parts[0] if parts else ""
+    return seg[:max_len]
+
+
+def _common_suffix(strings: Sequence[str], max_len: int = 3) -> str:
+    if len(strings) < 2:
+        return ""
+    rev = [s[::-1] for s in strings]
+    pref = os.path.commonprefix(rev)
+    out: List[str] = []
+    for ch in pref[:max_len]:
+        if ch in _CN_EDGE_STOPCHARS:
+            break
+        out.append(ch)
+    return "".join(out)[::-1]
+
+
+def _common_prefix(strings: Sequence[str], max_len: int = 3) -> str:
+    if len(strings) < 2:
+        return ""
+    pref = os.path.commonprefix(list(strings))
+    out: List[str] = []
+    for ch in pref[:max_len]:
+        if ch in _CN_EDGE_STOPCHARS:
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+def _snap_to_known_domain_term(
+    old_text: str,
+    new_text: str,
+    i1: int,
+    i2: int,
+    j1: int,
+    j2: int,
+    known_terms: Sequence[str],
+) -> Optional[Tuple[str, str]]:
+    """若某次局部改字落在已知专有名词内部（如 大理老师->大梨老师 仅差 理->梨），自动对齐到完整词条."""
+    best: Optional[Tuple[int, str, str]] = None
+    for term in known_terms:
+        tlen = len(term)
+        if tlen < 2 or tlen > 10:
+            continue
+        search_start = max(0, j1 - tlen + 1)
+        search_end = min(len(new_text), j2 + tlen - 1)
+        pos = new_text.find(term, search_start, search_end)
+        if pos < 0:
+            continue
+        term_end = pos + tlen
+        if pos <= j1 and term_end >= j2:
+            left_ext = j1 - pos
+            right_ext = term_end - j2
+            old_start = i1 - left_ext
+            old_end = i2 + right_ext
+            if old_start < 0 or old_end > len(old_text):
+                continue
+            # 验证前后扩展出来的上下文在 old_text 与 new_text 中确实一致
+            if old_text[old_start:i1] != new_text[pos:j1]:
+                continue
+            if old_text[i2:old_end] != new_text[j2:term_end]:
+                continue
+            cand_w = old_text[old_start:old_end]
+            cand_r = term
+            if cand_w != cand_r and build_fts_query(cand_w):
+                if best is None or tlen > best[0]:
+                    best = (tlen, cand_w, cand_r)
+    if best is not None:
+        return best[1], best[2]
+    return None
+
+
+def _build_suggested_expansions(
+    wrong: str,
+    right: str,
+    left_ctx: str,
+    right_ctx: str,
+    *,
+    limit: int = 4,
+) -> List[Dict[str, str]]:
+    """为单字改动生成基于原句邻近字符的一键扩词建议（过滤明显虚词边界）."""
+    if len(wrong) > 2 or len(right) > 2:
+        return []
+    out: List[Dict[str, str]] = []
+    seen: Set[Tuple[str, str]] = {(wrong, right)}
+
+    def _try_add(l_take: int, r_take: int) -> None:
+        if len(out) >= limit:
+            return
+        if l_take > len(left_ctx) or r_take > len(right_ctx):
+            return
+        lp = left_ctx[-l_take:] if l_take > 0 else ""
+        rp = right_ctx[:r_take] if r_take > 0 else ""
+        if lp and lp[0] in _CN_EDGE_STOPCHARS:
+            return
+        if rp and rp[-1] in _CN_EDGE_STOPCHARS:
+            return
+        w2 = f"{lp}{wrong}{rp}"
+        r2 = f"{lp}{right}{rp}"
+        if len(w2) < 2 or len(w2) > 6 or (w2, r2) in seen:
+            return
+        if not build_fts_query(w2):
+            return
+        seen.add((w2, r2))
+        out.append({"wrong": w2, "right": r2})
+
+    # 优先 2~3 字最常见的中文词长：右扩1、左扩1、右扩2、左右各1、左扩2
+    for l_take, r_take in ((0, 1), (1, 0), (0, 2), (1, 1), (2, 0), (1, 2)):
+        _try_add(l_take, r_take)
+    return out
+
+
+def extract_edit_diff_pairs(
+    old_text: str,
+    new_text: str,
+    *,
+    known_terms: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """从一条人工改字前后文本中提取干净的局部替换词对（自动过滤纯标点/整句重写）."""
+    old_s = (old_text or "").strip()
+    new_s = (new_text or "").strip()
+    if not old_s or not new_s or old_s == new_s:
+        return []
+
+    sm = difflib.SequenceMatcher(None, old_s, new_s, autojunk=False)
+    # 若相似度过低（接近整句重写），跳过避免提取噪声
+    if len(old_s) >= 8 and sm.ratio() < 0.45:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag != "replace":
+            continue
+        raw_w = old_s[i1:i2]
+        raw_r = new_s[j1:j2]
+        # 若整段替换过长或长度差悬殊，通常属于重听整句而非专有名词错词
+        if len(raw_w) > 10 or len(raw_r) > 10 or abs(len(raw_w) - len(raw_r)) > 4:
+            continue
+
+        left_ctx = _clean_context_side(old_s[:i1], from_left=True)
+        right_ctx = _clean_context_side(old_s[i2:], from_left=False)
+
+        snapped = _snap_to_known_domain_term(old_s, new_s, i1, i2, j1, j2, known_terms)
+        if snapped is not None:
+            w_clean, r_clean = snapped
+            snapped_flag = True
+        else:
+            w_clean, r_clean = _strip_pair_edge_punct(raw_w, raw_r)
+            snapped_flag = False
+
+        if not w_clean or not r_clean or w_clean == r_clean:
+            continue
+        if not build_fts_query(w_clean):
+            continue
+
+        results.append(
+            {
+                "wrong": w_clean,
+                "right": r_clean,
+                "left_ctx": left_ctx,
+                "right_ctx": right_ctx,
+                "snapped": snapped_flag,
+            }
+        )
+    return results
+
+
+def _count_fts_hits_capped(
+    conn: sqlite3.Connection,
+    term: str,
+    *,
+    cap: int = 1000,
+) -> Tuple[int, bool]:
+    fts_q = build_fts_query(term)
+    if not fts_q:
+        return 0, False
+    cnt = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM (SELECT rowid FROM subtitles_fts WHERE subtitles_fts MATCH ? LIMIT ?)",
+            (fts_q, cap + 1),
+        ).fetchone()[0]
+    )
+    if cnt > cap:
+        return cap, True
+    return cnt, False
+
+
+def _sample_corpus_contexts(
+    conn: sqlite3.Connection,
+    term: str,
+    *,
+    limit: int = 15,
+) -> List[Dict[str, Any]]:
+    if limit <= 0:
+        return []
+    fts_q = build_fts_query(term)
+    if not fts_q:
+        return []
+    # 多取一些候选再过滤字面子串并尽量分散到不同 BV 场次
+    rows = conn.execute(
+        """
+        SELECT s.id, s.up_name, s.bvid, s.page, s.pub_date, s.start_sec, s.content, s.content_locked
+          FROM subtitles_fts f
+          CROSS JOIN subtitles s ON s.id = f.rowid
+         WHERE subtitles_fts MATCH ?
+           AND s.is_visible = 1
+         LIMIT ?
+        """,
+        (fts_q, max(limit * 4, 40)),
+    ).fetchall()
+    picked: List[Dict[str, Any]] = []
+    seen_bvid: Set[str] = set()
+    fallback: List[Dict[str, Any]] = []
+    for r in rows:
+        txt = str(r["content"])
+        if term not in txt:
+            continue
+        item = {
+            "id": int(r["id"]),
+            "up_name": str(r["up_name"]),
+            "bvid": str(r["bvid"]),
+            "page": int(r["page"]),
+            "pub_date": str(r["pub_date"] or ""),
+            "start_sec": float(r["start_sec"]),
+            "content": txt,
+            "content_locked": int(r["content_locked"] or 0),
+        }
+        if item["bvid"] not in seen_bvid and len(picked) < limit:
+            seen_bvid.add(item["bvid"])
+            picked.append(item)
+        else:
+            fallback.append(item)
+    for it in fallback:
+        if len(picked) >= limit:
+            break
+        picked.append(it)
+    return picked
+
+
+def extract_manual_edit_candidates(
+    db: CorpusDB,
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+    min_edits: int = 1,
+    include_single_char: bool = False,
+    include_existing: bool = False,
+    include_ignored: bool = False,
+    count_corpus_hits: bool = True,
+    corpus_sample_limit: int = 0,
+    max_candidates: int = 100,
+    edit_sample_limit: int = 3,
+) -> Dict[str, Any]:
+    """从 subtitle_edits 审计历史自动 diff 提炼高频错词候选，支持多改次上下文共识扩词与全库待修统计."""
+    raw_rules = _load_raw_rules(rules_path)
+    bundle = load_rules(rules_path)
+    ignored_set = {(it["wrong"], it["right"]) for it in _clean_ignored_candidates_list(raw_rules)}
+
+    known_terms_set: Set[str] = set()
+    existing_probe_targets: Set[Tuple[str, str]] = set()
+    for r in raw_rules.get("replace_rules") or []:
+        if not isinstance(r, dict):
+            continue
+        tgt = str(r.get("target") or "").strip()
+        if tgt:
+            known_terms_set.add(tgt)
+        for p in r.get("fts_probes") or []:
+            ps = str(p).strip()
+            if ps and tgt:
+                existing_probe_targets.add((ps, tgt))
+    for grp in raw_rules.get("fuzzy_groups") or []:
+        if isinstance(grp, list):
+            for term in grp:
+                ts = str(term).strip()
+                if ts:
+                    known_terms_set.add(ts)
+    known_terms = sorted(known_terms_set, key=len, reverse=True)
+
+    with db.session() as conn:
+        # 1. 排除已被回滚的编辑记录
+        revert_rows = conn.execute(
+            "SELECT note FROM subtitle_edits WHERE edit_type = 'revert'"
+        ).fetchall()
+        reverted_ids: Set[int] = set()
+        for rr in revert_rows:
+            m = _REVERT_ID_RE.search(str(rr["note"] or ""))
+            if m:
+                reverted_ids.add(int(m.group(1)))
+
+        edit_rows = conn.execute(
+            """
+            SELECT e.id, e.subtitle_id, e.bvid, e.page, e.start_sec, e.edit_type,
+                   e.old_content, e.new_content, e.note, e.created_at,
+                   COALESCE(v.up_name, '') AS up_name
+              FROM subtitle_edits e
+              LEFT JOIN videos v ON v.bvid = e.bvid AND v.page = e.page
+             WHERE e.edit_type IN ('text', 'both')
+               AND e.old_content != e.new_content
+             ORDER BY e.id DESC
+            """
+        ).fetchall()
+
+        active_edits = [r for r in edit_rows if int(r["id"]) not in reverted_ids]
+
+        # 2. 收集每条 diff 出现记录
+        raw_occurrences: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        for er in active_edits:
+            pairs = extract_edit_diff_pairs(
+                str(er["old_content"]),
+                str(er["new_content"]),
+                known_terms=known_terms,
+            )
+            for p in pairs:
+                raw_occurrences[(p["wrong"], p["right"])].append(
+                    {
+                        "edit_id": int(er["id"]),
+                        "subtitle_id": int(er["subtitle_id"]),
+                        "bvid": str(er["bvid"]),
+                        "page": int(er["page"]),
+                        "start_sec": float(er["start_sec"]),
+                        "up_name": str(er["up_name"] or ""),
+                        "old": str(er["old_content"]),
+                        "new": str(er["new_content"]),
+                        "note": str(er["note"] or ""),
+                        "created_at": str(er["created_at"] or ""),
+                        "left_ctx": p["left_ctx"],
+                        "right_ctx": p["right_ctx"],
+                        "snapped": bool(p["snapped"]),
+                    }
+                )
+
+        # 3. 对同组多次出现的单字/短 diff，用跨编辑上下文最长公共前后缀自动扩成完整词条（如 木->沐 + 共同后缀 宝 => 木宝->沐宝）
+        merged_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        for (w, r), occs in raw_occurrences.items():
+            eff_w, eff_r = w, r
+            if len(w) == 1 and len(r) == 1 and len(occs) >= 2:
+                csuf = _common_suffix([o["left_ctx"] for o in occs])
+                cpre = _common_prefix([o["right_ctx"] for o in occs])
+                if csuf or cpre:
+                    cand_w = f"{csuf}{w}{cpre}"
+                    cand_r = f"{csuf}{r}{cpre}"
+                    if 2 <= len(cand_w) <= 8 and build_fts_query(cand_w):
+                        eff_w, eff_r = cand_w, cand_r
+            merged_groups[(eff_w, eff_r)].extend(occs)
+
+        # 4. 判定状态、过滤、统计全库待修条数
+        eff_min_edits = max(1, int(min_edits))
+        hidden_single_char_count = 0
+        ignored_total_count = 0
+        existing_total_count = 0
+        items: List[Dict[str, Any]] = []
+
+        for (w, r), occs in merged_groups.items():
+            edit_count = len(occs)
+            if edit_count < eff_min_edits:
+                continue
+
+            is_single = (len(w) == 1 and len(r) == 1)
+
+            # 规则覆盖状态判定
+            if (w, r) in existing_probe_targets or _apply_compiled_rules(w, bundle.replace_rules) == r:
+                status = "in_replace"
+                existing_total_count += 1
+                if not include_existing:
+                    continue
+            elif r.lower() in bundle.fuzzy_lookup and w in bundle.fuzzy_lookup[r.lower()]:
+                status = "in_fuzzy"
+                existing_total_count += 1
+                if not include_existing:
+                    continue
+            elif (w, r) in ignored_set:
+                status = "ignored"
+                ignored_total_count += 1
+                if not include_ignored:
+                    continue
+            else:
+                status = "candidate"
+
+            if is_single and not include_single_char:
+                hidden_single_char_count += 1
+                continue
+
+            corpus_hits: Optional[int] = None
+            corpus_hits_capped = False
+            corpus_samples: List[Dict[str, Any]] = []
+            if count_corpus_hits:
+                if is_single:
+                    # 单字在百万级库中 FTS 命中极高，仅做轻量 cap=100 探查避免误导与开销
+                    corpus_hits, corpus_hits_capped = _count_fts_hits_capped(conn, w, cap=100)
+                else:
+                    corpus_hits, corpus_hits_capped = _count_fts_hits_capped(conn, w, cap=1000)
+            if corpus_sample_limit > 0 and not is_single:
+                corpus_samples = _sample_corpus_contexts(conn, w, limit=corpus_sample_limit)
+
+            # 收集不重复示例与一键扩词建议
+            examples: List[Dict[str, Any]] = []
+            seen_sub_ids: Set[int] = set()
+            up_names: List[str] = []
+            seen_ups: Set[str] = set()
+            expansions: List[Dict[str, str]] = []
+            seen_exp: Set[Tuple[str, str]] = {(w, r)}
+            for o in occs:
+                if o["up_name"] and o["up_name"] not in seen_ups:
+                    seen_ups.add(o["up_name"])
+                    up_names.append(o["up_name"])
+                if len(examples) < edit_sample_limit and o["subtitle_id"] not in seen_sub_ids:
+                    seen_sub_ids.add(o["subtitle_id"])
+                    examples.append(
+                        {
+                            "edit_id": o["edit_id"],
+                            "subtitle_id": o["subtitle_id"],
+                            "bvid": o["bvid"],
+                            "page": o["page"],
+                            "start_sec": o["start_sec"],
+                            "up_name": o["up_name"],
+                            "old": o["old"],
+                            "new": o["new"],
+                            "note": o["note"],
+                            "created_at": o["created_at"],
+                        }
+                    )
+                if is_single and len(expansions) < 4:
+                    for ex in _build_suggested_expansions(w, r, o["left_ctx"], o["right_ctx"], limit=4):
+                        key = (ex["wrong"], ex["right"])
+                        if key not in seen_exp and len(expansions) < 4:
+                            seen_exp.add(key)
+                            expansions.append(ex)
+
+            score = edit_count * (min(corpus_hits or 0, 500) + 1)
+            items.append(
+                {
+                    "wrong": w,
+                    "right": r,
+                    "edit_count": edit_count,
+                    "is_single_char": is_single,
+                    "status": status,
+                    "corpus_hits": corpus_hits,
+                    "corpus_hits_capped": corpus_hits_capped,
+                    "score": score,
+                    "up_names": up_names,
+                    "last_edited_at": occs[0]["created_at"],
+                    "examples": examples,
+                    "suggested_expansions": expansions,
+                    "corpus_samples": corpus_samples,
+                }
+            )
+
+    items.sort(
+        key=lambda x: (
+            0 if x["status"] == "candidate" else 1,
+            1 if x["is_single_char"] else 0,
+            -int(x["edit_count"]),
+            -int(x["corpus_hits"] or 0),
+            x["wrong"],
+        )
+    )
+    return {
+        "total_edits_scanned": len(active_edits),
+        "candidate_count": len(items),
+        "hidden_single_char_count": hidden_single_char_count,
+        "ignored_count": len(ignored_set),
+        "existing_covered_count": existing_total_count,
+        "items": items[: max(1, int(max_candidates))],
+    }

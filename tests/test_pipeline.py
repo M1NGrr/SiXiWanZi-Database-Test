@@ -1713,3 +1713,88 @@ def test_admin_correction_rules_crud_preview_and_hot_reload(tmp_path: Path) -> N
     assert r_fdel.status_code == 200
     expr3, _ = build_fuzzy_fts_query("沐宝", fuzzy=True, rules_path=rules_file)
     assert '"木 宝"' not in expr3
+
+
+def test_manual_edit_candidate_extraction_consensus_ignore_and_revert(tmp_path: Path) -> None:
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+
+    db_file = tmp_path / "cand.db"
+    db = CorpusDB(db_file)
+    db.init_db()
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1CAND000001",
+            page=1,
+            up_name="沐霂",
+            pub_date="2026-12-03",
+            subtitle_status="ok",
+        ),
+        [
+            SubtitleRow(up_name="沐霂", bvid="BV1CAND000001", page=1, pub_date="2026-12-03", start_sec=1.0, end_sec=3.0, content="谢谢星宝的礼物"),
+            SubtitleRow(up_name="沐霂", bvid="BV1CAND000001", page=1, pub_date="2026-12-03", start_sec=4.0, end_sec=6.0, content="欢迎星宝来直播间"),
+            SubtitleRow(up_name="沐霂", bvid="BV1CAND000001", page=1, pub_date="2026-12-03", start_sec=7.0, end_sec=9.0, content="星宝今天也在吗"),
+            SubtitleRow(up_name="沐霂", bvid="BV1CAND000001", page=1, pub_date="2026-12-03", start_sec=10.0, end_sec=12.0, content="大家都在玩脆脆鲨游戏"),
+            SubtitleRow(up_name="沐霂", bvid="BV1CAND000001", page=1, pub_date="2026-12-03", start_sec=13.0, end_sec=15.0, content="这条会被回滚不进候选"),
+        ],
+    )
+    rules_file = tmp_path / "cand_rules.json"
+    rules_file.write_text(
+        json.dumps({"version": "1.3", "replace_rules": [], "fuzzy_groups": []}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    with db.session() as conn:
+        ids = [int(r[0]) for r in conn.execute("SELECT id FROM subtitles ORDER BY start_sec ASC").fetchall()]
+
+    # 两次改同一新词（仅差 星->欣，靠公共后缀 宝 自动共识扩成 星宝->欣宝）
+    db.edit_subtitle(ids[0], content="谢谢欣宝的礼物", note="改新外号")
+    db.edit_subtitle(ids[1], content="欢迎欣宝来直播间", note="改新外号")
+    # 一次单字新词改动（鲨->虾，上下文有 脆脆鲨->脆脆虾 扩词建议）
+    db.edit_subtitle(ids[3], content="大家都在玩脆脆虾游戏", note="听错")
+    # 一次修改后立即回滚（不应进入候选）
+    ev_rev = db.edit_subtitle(ids[4], content="这条会被回滚测试撤回")
+    db.revert_subtitle_edit(int(ev_rev["edit_id"]))
+
+    # 公网只读模式屏蔽候选接口
+    pub_client = TestClient(create_app(db_path=db_file, enable_admin=False, rules_path=rules_file))
+    assert pub_client.get("/api/v1/admin/rules/candidates").status_code == 404
+
+    client = TestClient(create_app(db_path=db_file, enable_admin=True, rules_path=rules_file))
+
+    # 默认隐藏单字改动：星宝->欣宝 自动扩为 2 字候选直接浮现，且统计全库还剩 1 条待修
+    r1 = client.get("/api/v1/admin/rules/candidates")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["total_edits_scanned"] == 3
+    assert d1["hidden_single_char_count"] == 1
+    assert len(d1["items"]) == 1
+    it0 = d1["items"][0]
+    assert it0["wrong"] == "星宝" and it0["right"] == "欣宝"
+    assert it0["edit_count"] == 2
+    assert it0["corpus_hits"] == 1
+
+    # 开启 include_single_char=true：单字 鲨->虾 出现并带 脆鲨->脆虾 / 脆脆鲨->脆脆虾 扩词建议
+    r2 = client.get("/api/v1/admin/rules/candidates", params={"include_single_char": "true"})
+    assert r2.status_code == 200
+    single_items = [x for x in r2.json()["items"] if x["is_single_char"]]
+    assert len(single_items) == 1
+    assert single_items[0]["wrong"] == "鲨" and single_items[0]["right"] == "虾"
+    exp_pairs = {(e["wrong"], e["right"]) for e in single_items[0]["suggested_expansions"]}
+    assert ("脆鲨", "脆虾") in exp_pairs or ("脆脆鲨", "脆脆虾") in exp_pairs
+
+    # 忽略 -> 消失；带 include_ignored 可见；恢复 -> 重现
+    r_ign = client.post(
+        "/api/v1/admin/rules/candidates/ignore",
+        json={"wrong_term": "星宝", "right_term": "欣宝", "reason": "临时测试忽略"},
+    )
+    assert r_ign.status_code == 200
+    assert client.get("/api/v1/admin/rules/candidates").json()["candidate_count"] == 0
+    r_show_ign = client.get("/api/v1/admin/rules/candidates", params={"include_ignored": "true"})
+    assert r_show_ign.json()["items"][0]["status"] == "ignored"
+
+    r_unign = client.post(
+        "/api/v1/admin/rules/candidates/unignore",
+        json={"wrong_term": "星宝", "right_term": "欣宝"},
+    )
+    assert r_unign.status_code == 200
+    assert client.get("/api/v1/admin/rules/candidates").json()["candidate_count"] == 1

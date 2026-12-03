@@ -464,6 +464,43 @@
 
     <div id="rulePreviewBox" class="panel hidden"></div>
 
+    <!-- 从人工校对自动提炼的候选错词（Phase 4A） -->
+    <div class="panel" style="padding:14px 16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+        <div>
+          <b style="font-size:15px;">从人工校对提炼的候选错词</b>
+          <span id="candSummary" style="font-size:12.5px;color:var(--muted);margin-left:8px;">加载中...</span>
+        </div>
+        <div class="filters-row" style="margin-top:0;">
+          <label>最少改次：<input id="candMinEdits" type="number" min="1" max="50" value="1" style="width:58px;" onchange="loadEditCandidates()" /></label>
+          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+            <input id="candShowSingle" type="checkbox" onchange="loadEditCandidates()" />
+            <span id="candSingleLabel">显示单字改动</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+            <input id="candShowIgnored" type="checkbox" onchange="loadEditCandidates()" />
+            显示已忽略
+          </label>
+          <button class="btn sec sm" onclick="loadEditCandidates()">刷新候选</button>
+        </div>
+      </div>
+      <div style="overflow:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:200px;">候选词对（原错词 → 目标词）</th>
+              <th style="width:130px;">改次 / 全库待修</th>
+              <th>最近人工改字语境样例</th>
+              <th style="width:230px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="editCandidatesTbody">
+            <tr><td colspan="4" class="empty">正在从人工校对历史提炼候选...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- 自动替换规则列表 -->
     <div class="panel" style="padding:14px 16px;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
@@ -975,7 +1012,7 @@ function switchTab(tab) {
     document.getElementById('tab-' + name).classList.toggle('active', name === tab);
   }
   if (tab === 'review' && rvItems.length === 0) loadReviewQueue(1);
-  if (tab === 'rules') loadRules();
+  if (tab === 'rules') { loadRules(); loadEditCandidates(); }
   if (tab === 'edits') loadEdits(1);
   if (tab === 'videos') loadVideos();
   if (tab === 'ingest') { checkAuth(); pollIngestStatus(); pollBackfillStatus(); }
@@ -1706,6 +1743,7 @@ async function saveEditorRule() {
   showToast(`规则 ${data.rule.id} 已${isEdit ? '更新' : '创建'}${normMsg} ✓`);
   closeRuleEditor();
   await loadRules();
+  await loadEditCandidates();
 }
 
 async function deleteExistingRule(ruleId) {
@@ -1720,6 +1758,7 @@ async function deleteExistingRule(ruleId) {
   showToast(`已删除规则 ${ruleId} ✓`);
   if (editingRuleOriginId === ruleId) closeRuleEditor();
   await loadRules();
+  await loadEditCandidates();
 }
 
 async function runFullNormalize(dryRun) {
@@ -1786,6 +1825,160 @@ async function applyGlobalRule() {
   document.getElementById('ruleNote').value = '';
   document.getElementById('rulePreviewBox').classList.add('hidden');
   await loadRules();
+  await loadEditCandidates();
+}
+
+// ===== 3.1 从人工改字历史提炼的候选错词（Phase 4A） =====
+function escapeRegexLiteral(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function loadEditCandidates() {
+  const minEdits = Math.max(1, parseInt(document.getElementById('candMinEdits')?.value || '1', 10));
+  const showSingle = Boolean(document.getElementById('candShowSingle')?.checked);
+  const showIgnored = Boolean(document.getElementById('candShowIgnored')?.checked);
+  const params = new URLSearchParams({
+    min_edits: String(minEdits),
+    include_single_char: showSingle ? 'true' : 'false',
+    include_ignored: showIgnored ? 'true' : 'false',
+    limit: '60'
+  });
+  const r = await fetch('/api/v1/admin/rules/candidates?' + params.toString(), { cache: 'no-store' });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '加载候选错词失败', true); return; }
+
+  const hiddenSingle = Number(data.hidden_single_char_count || 0);
+  const singleLbl = document.getElementById('candSingleLabel');
+  if (singleLbl) {
+    singleLbl.textContent = (!showSingle && hiddenSingle > 0)
+      ? `显示单字改动（已隐藏 ${hiddenSingle} 条）`
+      : '显示单字改动';
+  }
+  document.getElementById('candSummary').textContent =
+    `已扫描 ${data.total_edits_scanned} 条有效改字记录 · 当前待审 ${data.candidate_count} 条` +
+    (data.ignored_count ? ` · 已忽略 ${data.ignored_count} 条` : '');
+
+  const tbody = document.getElementById('editCandidatesTbody');
+  const items = data.items || [];
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty">暂无待沉淀的人工改字候选（平时在检索或校对台改过错字后，会自动汇总在这里；单字改动可勾选上方「显示单字改动」查看）。</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = items.map(it => {
+    const sw = encodeURIComponent(it.wrong);
+    const sr = encodeURIComponent(it.right);
+    const singleBadge = it.is_single_char ? ' <span class="badge src-mixed">单字</span>' : '';
+    const ignBadge = it.status === 'ignored' ? ' <span class="badge src-external">已忽略</span>' : '';
+    const hitsText = it.corpus_hits == null
+      ? '-'
+      : `${it.corpus_hits}${it.corpus_hits_capped ? '+' : ''} 条`;
+    const expHtml = (it.suggested_expansions && it.suggested_expansions.length)
+      ? `<div class="probe-list" style="margin-top:6px;"><span style="font-size:11px;color:var(--muted);">一键扩词：</span>` +
+        it.suggested_expansions.map(ex => {
+          const ew = encodeURIComponent(ex.wrong);
+          const er = encodeURIComponent(ex.right);
+          return `<button type="button" class="qspk-btn" style="font-size:11px;padding:1px 7px;" onclick="promoteCandidateToEditor(decodeURIComponent('${ew}'), decodeURIComponent('${er}'))">${esc(ex.wrong)} → ${esc(ex.right)}</button>`;
+        }).join('') + `</div>`
+      : '';
+    const exRows = (it.examples || []).slice(0, 2).map(ex => `
+      <div style="margin-bottom:4px;font-size:12px;line-height:1.45;">
+        <span class="badge up" style="font-size:11px;padding:1px 6px;">${esc(ex.up_name || '-')}</span>
+        <span style="color:var(--muted);">${esc(ex.bvid)} P${ex.page}</span><br/>
+        <span class="diff-old">${esc(ex.old)}</span> → <span class="diff-new">${esc(ex.new)}</span>
+      </div>
+    `).join('');
+
+    const ignoreBtn = it.status === 'ignored'
+      ? `<button class="btn sec sm" onclick="unignoreCandidateUi(decodeURIComponent('${sw}'), decodeURIComponent('${sr}'))">恢复</button>`
+      : `<button class="btn danger sm" onclick="ignoreCandidateUi(decodeURIComponent('${sw}'), decodeURIComponent('${sr}'))">忽略</button>`;
+
+    return `
+      <tr>
+        <td>
+          <div><span class="diff-old">${esc(it.wrong)}</span> → <span class="diff-new">${esc(it.right)}</span>${singleBadge}${ignBadge}</div>
+          ${expHtml}
+        </td>
+        <td>
+          <div>人工改过 <b>${it.edit_count}</b> 次</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px;">全库待修：<b>${hitsText}</b></div>
+        </td>
+        <td>${exRows || '<span style="color:var(--muted);">—</span>'}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn sec sm" onclick="previewCandidateLiteral(decodeURIComponent('${sw}'), decodeURIComponent('${sr}'))">预览</button>
+          <button class="btn ok sm" onclick="promoteCandidateToEditor(decodeURIComponent('${sw}'), decodeURIComponent('${sr}'))">转入规则</button>
+          <button class="btn sec sm" onclick="promoteCandidateToFuzzy(decodeURIComponent('${sw}'), decodeURIComponent('${sr}'))">加模糊组</button>
+          ${ignoreBtn}
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function previewCandidateLiteral(wrong, right) {
+  showToast(`正在预览「${wrong} → ${right}」全库命中...`);
+  const r = await fetch('/api/v1/admin/rules/preview-add', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ wrong_term: wrong, right_term: right })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '预览失败', true); return; }
+  renderRulePreviewResult(
+    `候选预览：<code>${esc(data.wrong_term)}</code> → <code>${esc(data.right_term)}</code>`,
+    data.matched_count,
+    data.locked_skipped,
+    '',
+    data.samples
+  );
+}
+
+function promoteCandidateToEditor(wrong, right) {
+  openRuleEditor(null);
+  document.getElementById('edRuleTarget').value = right;
+  document.getElementById('edRulePattern').value = escapeRegexLiteral(wrong);
+  document.getElementById('edRuleProbes').value = wrong;
+  document.getElementById('edRuleNote').value = `人工校对候选沉淀：${wrong} -> ${right}`;
+  document.getElementById('edRuleApplyCorpus').checked = true;
+  showToast(`已填入「${wrong} → ${right}」，建议先点「预览正则命中」确认无误杀`);
+}
+
+async function promoteCandidateToFuzzy(wrong, right) {
+  if (!window.confirm(`确认将「${right} / ${wrong}」新增为一条 Tier 3 同音模糊搜索词组（不改原文字幕，仅搜索扩展）？`)) return;
+  const r = await fetch('/api/v1/admin/rules/fuzzy', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ terms: [right, wrong] })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '加入模糊词组失败', true); return; }
+  showToast(`已将「${right} / ${wrong}」加入模糊搜索词组 ✓`);
+  await loadRules();
+  await loadEditCandidates();
+}
+
+async function ignoreCandidateUi(wrong, right) {
+  const r = await fetch('/api/v1/admin/rules/candidates/ignore', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ wrong_term: wrong, right_term: right, reason: '后台面板忽略' })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '忽略失败', true); return; }
+  showToast(`已忽略候选「${wrong} → ${right}」`);
+  await loadEditCandidates();
+}
+
+async function unignoreCandidateUi(wrong, right) {
+  const r = await fetch('/api/v1/admin/rules/candidates/unignore', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ wrong_term: wrong, right_term: right })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '恢复失败', true); return; }
+  showToast(`已恢复候选「${wrong} → ${right}」`);
+  await loadEditCandidates();
 }
 
 function renderFuzzyGroupsTable() {
@@ -1851,6 +2044,7 @@ async function addFuzzyGroupUi() {
   document.getElementById('newFuzzyInput').value = '';
   showToast('已新增模糊搜索词组并实时生效 ✓');
   await loadRules();
+  await loadEditCandidates();
 }
 
 async function saveFuzzyGroupUi(idx) {

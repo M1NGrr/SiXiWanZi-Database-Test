@@ -1,7 +1,7 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `3011e36`+（2026-12-04）  
+> **最后核对基线**：`main` @ `6634066`+（2026-12-04）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
@@ -24,7 +24,7 @@
 | **声纹打分** | `sixiwanzi_corpus/voiceprint.py`（`run.py score-voiceprints` / `enroll-voiceprint`） | 5-Prototype CAM++ GPU 声纹打分与成员声纹模板提取（读写 `config/voiceprints.json`） | `.venv` | 是 | 是（优先 CUDA） |
 | **声纹校准** | `scripts/calibrate_voiceprint.py` / `scripts/upgrade_voiceprints.py` | 基于人工锁定样本校准成员阈值 / 跨年代 5 原型模板重建与留出集验证 | `.venv` | 只读库（`--apply` 写 JSON） | `upgrade` 用 GPU/CPU |
 | **纠错规则** | `config/correction_rules.json` + `sixiwanzi_corpus/normalizer.py`（`run.py normalize-corpus`） | v1.3 三层专有名词纠错引擎（FTS5 探针秒级扫描全库、跳过人工锁定行 `content_locked=1`） | `.venv` | 是（`--dry-run` 只读） | 否 |
-| **错词挖掘** | `scripts/mine_correction_rules.py` | 全库 SQLite 只读（`mode=ro`）同音错词自动挖掘与高频候选报告生成 | `.venv` | 否（纯只读） | 否 |
+| **错词挖掘/巡检** | `scripts/mine_correction_rules.py` | 全库 SQLite 只读同音错词挖掘 + 人工校对历史（`subtitle_edits`）AI 错词巡检打包（`--ai-audit`） | `.venv` | 否（纯只读） | 否 |
 | **统一 CLI** | `sixiwanzi_corpus/cli.py`（`run.py`） | 全功能 CLI 入口（登录、元信息抓取、声纹、纠错、索引优化、检索、可见性、本地 Web/校对台） | `.venv` | 视子命令 | 仅声纹/补录 |
 | **云端同步** | `scripts/sync_to_cloud.ps1` / `scripts/deploy_code_only.ps1` | 本地追新差量热同步上云 / 仅发布代码与公告（当前暂缓使用，预留） | 自动切换 / SSH | 本地+云端 | 可选（`-SyncOnly` 不占） |
 
@@ -277,25 +277,32 @@ Stop-Process -Id <PID> -Force
 .\.venv\Scripts\python.exe run.py optimize-db
 ```
 
-### 6.2 全库只读同音错词自动挖掘（`scripts/mine_correction_rules.py`）
+### 6.2 全库只读同音错词挖掘 & AI 错词巡检打包（`scripts/mine_correction_rules.py`）
 
 - **项目位置**：`scripts/mine_correction_rules.py`（使用 `.venv`）
-- **作用与内容**：以 SQLite **只读 URI 模式（`mode=ro`）** 遍历预设的同音/近音探针词表，统计全库 FTS5 命中次数、抽取语境样例，并自动标注每条候选词的状态（`in_replace` 已在替换规则 / `in_fuzzy` 已在模糊词组 / `NEW_CANDIDATE` 新发现高频错词）。**可与后台写入安全并发，不锁库、不写库**。
-- **中止说明**：纯只读扫描，随时可 `Ctrl+C` 或强杀，零副作用。
+- **作用与内容**：
+  - **常规探针模式**：以 SQLite 只读模式遍历内置同音/近音探针词表，统计全库 FTS5 命中次数与样例，标出 `NEW_CANDIDATE`。
+  - **AI 错词巡检模式（`--ai-audit` / `--include-edits`）**：整合「内置探针候选」+「`subtitle_edits` 人工改字未入表候选」，为每条候选自动从全库抽样 15 条分散场次的真实语境句子，并附加拼音与规则摘要输出至 `data\tmp_asr\ai_rule_audit.json`，供 AI 一次性完成 **Tier 1 / Tier 2 防误杀正则 / Tier 3 模糊词组 / Qwen3-ASR 源头热词** 升级提案。
+- **中止说明**：纯只读扫描，可与后台写入安全并发，随时可 `Ctrl+C` 或强杀，零副作用。
 
 ```powershell
-# 【启动·终端直接查看】扫描全库命中 >= 15 次的同音错词候选与样例
-.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15
+# 【AI 错词巡检一键打包·推荐】汇总人工改字候选 + 内置同音探针 + 每条抽样 15 句全库语境
+# 默认输出到 data\tmp_asr\ai_rule_audit.json（供对话中让 AI 直接读取并起草分级规则提案）
+.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --ai-audit
 
-# 【启动·导出 JSON 报告】便于复核与归档
+# 【仅看人工改字提炼结果】（跳过内置探针表，可选 --include-single-char 查看单字改动）
+.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --no-probes --include-edits --sample-size 15
+
+# 【常规探针扫描】仅扫描内置同音探针命中 >= 15 次的候选
+.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15
 .\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15 --out data\tmp_asr\qwen3_mined_rules.json
 ```
 
-#### 规则升级标准闭环（新增纠错词推荐流程）
-1. 跑 `mine_correction_rules.py --min-hits 15` 发现 `NEW_CANDIDATE` 高频错词并抽检语境样例（确认有无常规词误杀风险，例如 `男友神仙`、`甜豆宝宝`）；
-2. 将高置信词（带边界正则保护）写入 `config/correction_rules.json` 的 `replace_rules`，歧义词写入 `fuzzy_groups`；
-3. 先跑 `run.py normalize-corpus --dry-run` 核对受影响条数与样例；
-4. 确认无误后依次执行 `run.py normalize-corpus` → `run.py optimize-db` → `.\.venv\Scripts\python.exe -m pytest -q`。
+#### AI 错词巡检与规则升级标准闭环
+1. 运行 `mine_correction_rules.py --ai-audit` 生成 `data\tmp_asr\ai_rule_audit.json`（汇总人工改字候选与全库新冒头同音错词）；
+2. AI 读取报告中的 15 句真实语境样例，输出分级提案：**Tier 1 全局替换** / **Tier 2 带边界正则**（排除如 `男友神仙`、`甜豆宝宝` 等误杀例外）/ **Tier 3 模糊搜索词组** / **Qwen3-ASR 源头热词补充**；
+3. 人工拍板确认后写入 `config/correction_rules.json`（支持热重载，无需重启 `run.py serve`）；
+4. 依次执行 `run.py normalize-corpus --dry-run` → `run.py normalize-corpus` → `run.py optimize-db` → `.\.venv\Scripts\python.exe -m pytest -q`。
 
 ### 6.3 本地人工校对台与规则沉淀（`run.py serve`）
 
@@ -305,6 +312,7 @@ Stop-Process -Id <PID> -Force
   - 本地后台人工校对与运维台：`http://127.0.0.1:8000/admin`（等价路由 `/debug`、`/ui`；云端公网模式已彻底禁用）
   - 在 `/admin` 修改字幕后自动标记 `content_locked=1`（防止后续转录与批量纠错覆盖）；修正说话人后自动标记 `speaker_locked=1`（可直接喂给 `scripts/calibrate_voiceprint.py` 自动校准声纹阈值）。
   - 在 `/admin`「错词表管理」页可直接**查看、筛选、预览命中、新建、编辑、删除** `config/correction_rules.json` 中的全部自动替换规则（Tier 1 / Tier 2 正则边界、成员/日期约束）与 Tier 3 同音模糊搜索词组，并支持单规则/全库清洗（接口：`/api/v1/admin/rules`、`/rules/replace/*`、`/rules/fuzzy/*`、`/rules/normalize`）。
+  - 同页内置「**从人工校对提炼的候选错词**」候选池：自动 diff 扫描 `subtitle_edits` 有效改字记录（默认改过 ≥ 1 次即可进候选、默认折叠单字改动并带一键扩词建议），支持预览全库待修命中、一键转入规则编辑器/模糊搜索词组或忽略（接口：`/api/v1/admin/rules/candidates`、`/rules/candidates/ignore`、`/rules/candidates/unignore`）。
 
 ```powershell
 # 【启动】本地完整模式（含公开检索页 + /admin 校对台，默认 127.0.0.1:8000）
@@ -380,7 +388,8 @@ nvidia-smi
 | **暂停 / 恢复手动 Qwen3 流水线** | 暂停：创建 `data\tmp_asr\PAUSE_QWEN3`；恢复：删除该文件后重跑 |
 | **单独强制重录某个 BV 的某一 P** | `.venv-qwen-asr` 跑 `scripts\qwen3_backfill.py --bvid <BV> --page <P> --force`（先设 `PYTORCH_CUDA_ALLOC_CONF`） |
 | **只补跑未打分分 P 的 GPU 声纹** | `.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0`（优雅暂停：创建 `data\tmp_asr\PAUSE_SV`） |
-| **扫描全库挖掘新同音错词** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15` |
+| **跑一次 AI 错词巡检 / 根据我的改字更新错词表** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --ai-audit`（生成 `data\tmp_asr\ai_rule_audit.json` 后由 AI 分级评估 Tier 1/2/3 与 ASR 热词并提议更新） |
+| **扫描全库内置探针挖掘同音错词** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15` |
 | **预览并执行全库专有名词纠错** | 先 `run.py normalize-corpus --dry-run`，再 `run.py normalize-corpus` + `run.py optimize-db` |
 | **用人工校对样本校准声纹阈值** | 先 `scripts\calibrate_voiceprint.py`，确认提升后加 `--apply` |
 | **启动本地网页和 `/admin` 人工校对台** | `.\.venv\Scripts\python.exe run.py serve`（`Ctrl+C` 中止） |
