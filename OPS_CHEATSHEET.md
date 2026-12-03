@@ -1,23 +1,32 @@
-# 本地增量与运维速查表（OPS Cheatsheet）
+# 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
-> **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `6c19b0b`（2026-12-03）  
-> **运行环境前提**：所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 Windows PowerShell 5.1 中执行（命令串联用 `;`，不使用 `&&`）。
+> **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
+> **最后核对基线**：`main` @ `eb5e2ac`（2026-12-03）  
+> **运行环境前提**：
+> - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
+> - **双虚拟环境严格隔离**：
+>   - **主环境 `.venv\Scripts\python.exe`**（Python 3.13 + CUDA 12 `onnxruntime-gpu`）：用于 `run.py` 全部子命令、CAM++ 声纹打分与校准、词表纠错与错词挖掘、隔离缓存库、FastAPI 服务及 `pytest`。
+>   - **Qwen3-ASR 隔离环境 `.venv-qwen-asr\Scripts\python.exe`**（Python 3.12 + CUDA 12.8 `torch` + `qwen-asr`）：**仅用于**直接运行 `scripts\qwen3_backfill.py`（运行前必须设置 `$env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"`；通过 `auto_sync.ps1` / `run_qwen3_correction.ps1` / `backfill-video` 调用时会自动设置）。
 
 ---
 
 ## 一、核心脚本与模块总览
 
-| 模块 / 脚本位置 | 核心作用 | 是否写主库 | 是否占 GPU |
-| :--- | :--- | :---: | :---: |
-| `scripts/manage_auto_sync_task.ps1` | 管理 Windows 定时任务 `SiXiWanZi-AutoSync`（安装 / 改时间 / 查状态 / 立即触发 / 暂停 / 卸载） | 否 | 否 |
-| `scripts/auto_sync.ps1` | 两段式增量自动同步主脚本（单实例锁 + 隔离缓存库 + 4 类 Windows 桌面提醒 + 自动清理暂停标记） | 仅完工分 P 原子合入 | 有新任务时占 GPU |
-| `scripts/pause_auto_sync.ps1` | 一键临时暂停正在运行的自动同步（当前分 P 落库到缓存库即退，无需手动恢复） | 否 | 释放 GPU |
-| `sixiwanzi_corpus/incremental_staging.py` | 隔离缓存库引擎（`stage` 发现登记 / `status` 查队列 / `commit` 严格门禁原子合入主库） | 仅 `commit` 原子写入 | 否 |
-| `sixiwanzi_corpus/manual_backfill.py`（`run.py backfill-video`） | 主动补录单个视频（支持民间录播、按投稿时间插入时间轴，一键完成转录 + 声纹 + 纠错 + 优化） | 是（直接补入主库） | 是（除非 `--register-only`） |
-| `scripts/run_qwen3_correction.ps1` | 主库手动一键收口流水线（Qwen3-ASR → 声纹 → 词表纠错 → FTS5 优化） | 是 | 是 |
-| `sixiwanzi_corpus/cli.py`（`run.py`） | 全功能 CLI 入口（登录、查库、手动抓列表、声纹、纠错、检索、本地 Web 服务等） | 视子命令 | 仅声纹/补录 |
-| `scripts/sync_to_cloud.ps1` | 本地追新并差量热同步上云（当前暂缓使用，预留） | 本地+云端 | 可选（`-SyncOnly` 不占） |
+| 分类 | 模块 / 脚本位置 | 核心作用 | 使用环境 | 是否写主库 | 是否占 GPU |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **定时增量** | `scripts/manage_auto_sync_task.ps1` | 管理 Windows 定时任务 `SiXiWanZi-AutoSync`（安装 / 改时间 / 查状态 / 立即触发 / 暂停 / 卸载） | PowerShell | 否 | 否 |
+| **定时增量** | `scripts/auto_sync.ps1` | 两段式增量自动同步主脚本（单实例锁 + 隔离缓存库 + 4 类桌面提醒 + 自动清理暂停标记） | 自动切换双环境 | 仅完工分 P 原子合入 | 有新任务时占 GPU |
+| **定时增量** | `scripts/pause_auto_sync.ps1` | 一键临时暂停自动同步（同时写入 `PAUSE_AUTO_SYNC` / `PAUSE_QWEN3` / `PAUSE_SV`，当前分 P 落库即退） | PowerShell | 否 | 释放 GPU |
+| **缓存库** | `sixiwanzi_corpus/incremental_staging.py` | 隔离缓存库引擎（`stage` 发现登记 / `status` 查队列 / `commit` 严格门禁原子合入主库） | `.venv` | 仅 `commit` 原子写入 | 否 |
+| **主动补录** | `sixiwanzi_corpus/manual_backfill.py`（`run.py backfill-video`） | 主动补录单个视频（支持民间录播、按投稿时间插入时间轴，一键转录 + 声纹 + 纠错 + 优化） | `.venv`（内调 Qwen） | 是（直接补入主库） | 是（除非 `--register-only`） |
+| **转录流水线** | `scripts/run_qwen3_correction.ps1` | 主库手动一键转录与收口流水线（Qwen3-ASR → 5-Prototype 声纹 → v1.3 纠错 → FTS5 优化） | 自动切换双环境 | 是 | 是 |
+| **转录引擎** | `scripts/qwen3_backfill.py` + `sixiwanzi_corpus/qwen_segmenter.py` | Qwen3-ASR-1.7B + 向量化 VAD + ForcedAligner-0.6B GPU 转录引擎（支持单场/单分 P 重录、热词裁剪、停顿切句与锁定保护） | `.venv-qwen-asr` | 是 | 是 |
+| **声纹打分** | `sixiwanzi_corpus/voiceprint.py`（`run.py score-voiceprints` / `enroll-voiceprint`） | 5-Prototype CAM++ GPU 声纹打分与成员声纹模板提取（读写 `config/voiceprints.json`） | `.venv` | 是 | 是（优先 CUDA） |
+| **声纹校准** | `scripts/calibrate_voiceprint.py` / `scripts/upgrade_voiceprints.py` | 基于人工锁定样本校准成员阈值 / 跨年代 5 原型模板重建与留出集验证 | `.venv` | 只读库（`--apply` 写 JSON） | `upgrade` 用 GPU/CPU |
+| **纠错规则** | `config/correction_rules.json` + `sixiwanzi_corpus/normalizer.py`（`run.py normalize-corpus`） | v1.3 三层专有名词纠错引擎（FTS5 探针秒级扫描全库、跳过人工锁定行 `content_locked=1`） | `.venv` | 是（`--dry-run` 只读） | 否 |
+| **错词挖掘** | `scripts/mine_correction_rules.py` | 全库 SQLite 只读（`mode=ro`）同音错词自动挖掘与高频候选报告生成 | `.venv` | 否（纯只读） | 否 |
+| **统一 CLI** | `sixiwanzi_corpus/cli.py`（`run.py`） | 全功能 CLI 入口（登录、元信息抓取、声纹、纠错、索引优化、检索、可见性、本地 Web/校对台） | `.venv` | 视子命令 | 仅声纹/补录 |
+| **云端同步** | `scripts/sync_to_cloud.ps1` / `scripts/deploy_code_only.ps1` | 本地追新差量热同步上云 / 仅发布代码与公告（当前暂缓使用，预留） | 自动切换 / SSH | 本地+云端 | 可选（`-SyncOnly` 不占） |
 
 ---
 
@@ -30,7 +39,7 @@
 2. **阶段 2（占 GPU）**：弹出「正在占用 GPU」桌面通知，在缓存库内依次执行 `Qwen3-ASR-1.7B` 转录 → `5-Prototype CAM++` 声纹打分 → `v1.3` 专有名词纠错。
 3. **阶段 3（原子合入）**：仅将彻底完工（`ok + asr-qwen3-1.7b + line_count>0 + voiceprint_status='done'`）的分 P 原子合入主库并做 `optimize-db`，同时清理缓存库已合入项；未完成/失败项保留在缓存库不污染主库。完成后弹出结果通知。
 
-### 常用命令（启动 / 状态 / 暂停 / 中止 / 维护）
+### 常用命令（启动 / 状态 / 暂停 / 维护）
 
 ```powershell
 # 【查看状态】查看定时任务状态（下次运行/上次结果）+ 隔离缓存库待处理队列
@@ -68,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File scripts\manage_auto_sync_task.ps1 -Acti
 ```powershell
 # 1. 停止计划任务并查看仍在运行的同步/转录/声纹进程 PID
 Stop-ScheduledTask -TaskName "SiXiWanZi-AutoSync" -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'auto_sync|qwen3_backfill|score-voiceprints|backfill-video' } | Select-Object ProcessId, Name, CommandLine | Format-List
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'auto_sync|qwen3_backfill|run_qwen3_correction|score-voiceprints|backfill-video' } | Select-Object ProcessId, Name, CommandLine | Format-List
 
 # 2. 按查到的 PID 强制结束（把 <PID> 替换为实际数字）
 Stop-Process -Id <PID> -Force
@@ -95,8 +104,9 @@ Stop-Process -Id <PID> -Force
 
 ## 四、单视频主动补录（民间录播 / 非官方回放列表）
 
-* **代码位置**：`sixiwanzi_corpus/manual_backfill.py`（CLI：`run.py backfill-video`；私有 API：`POST /api/v1/admin/videos/backfill`，不在前端外显）
-* **作用**：添加未进入官方「直播回放」列表的视频（含民间录播组投稿），默认**按 B 站投稿时间插入时间轴**，一键完成登记 → Qwen3-ASR → 5-Prototype 声纹 → 词表纠错 → FTS5 优化，不影响定时增量机制。
+- **代码位置**：`sixiwanzi_corpus/manual_backfill.py`（CLI：`run.py backfill-video`；私有 API：`POST /api/v1/admin/videos/backfill`，不在公开前端外显）
+- **作用与内容**：添加未进入官方「直播回放」列表的视频（含民间录播组投稿），默认**按 B 站投稿时间插入时间轴**，一键串行完成元信息登记 → `Qwen3-ASR-1.7B` 转录 → `5-Prototype` 声纹打分 → `v1.3` 词表纠错 → `FTS5` 优化，不影响定时增量机制。
+- **暂停 / 中止**：前台执行时可用 `Ctrl+C` 中止，或在转录/声纹阶段分别创建 `data\tmp_asr\PAUSE_QWEN3` / `data\tmp_asr\PAUSE_SV` 优雅停止；已落库分 P 原子保留，重新运行同一命令即可续接（加 `--force` 强制重跑）。
 
 ```powershell
 # 【标准一键补录】支持裸 BV 号或完整 B 站链接（民间录播必须用 --up 指定归属成员：沐霂 / 又一 / 恬豆 / 梨安）
@@ -112,64 +122,263 @@ Stop-Process -Id <PID> -Force
 
 ---
 
-## 五、主库手动分步命令（备选 / 人工维护）
+## 五、本地转录与声纹流水线（主库手动 / 专项重录）
 
-当不想走隔离缓存库、需要直接对主库 `data\sixiwanzi_subtitles.db` 执行单步操作时使用：
+当需要**直接对主库 `data\sixiwanzi_subtitles.db`** 执行手动追新、指定场次重录、单独补跑声纹或声纹模板校准时使用本节命令。
+
+### 5.1 官方回放元信息登记与失败重试（`sixiwanzi_corpus/ingest.py` → `run.py`）
+
+- **项目位置**：`sixiwanzi_corpus/ingest.py`（通过 `run.py` 调用，使用 `.venv`）
+- **作用与内容**：仅抓取 B 站视频与分 P 元信息并在主库登记为 `pending`（**不拉取 B 站 `ai-zh` 字幕**，不占 GPU）；支持按总时长增长自动发现同 BV 追加的新分 P。
+- **中止与续跑**：前台按 `Ctrl+C` 即安全退出，已登记场次均已提交 SQLite，重跑自动跳过已入库分 P。
 
 ```powershell
-# 1. 手动登记官方回放列表新分 P 到主库（已自动支持按总时长增长发现同 BV 追加分 P；--check-new-parts 可强制复检全部 BV）
+# 增量扫描 4 位成员最新回放列表（默认每人 5 场，推荐 --limit 10；传 0 为全量扫描）
 .\.venv\Scripts\python.exe run.py ingest-up all --limit 10
+
+# 仅扫描指定成员，或强制复检清单内所有 BV 的远端追加分 P（--check-new-parts）
+.\.venv\Scripts\python.exe run.py ingest-up 沐霂 --limit 10 --check-new-parts
+
+# 手动登记指定 BV 号（支持多个 BV；--pages 限制分 P；--force 强制重置为 pending）
 .\.venv\Scripts\python.exe run.py ingest-bvid BV1xxxxxxxxx --check-new-parts
 
-# 2. 重试此前元信息抓取失败的 BV 号
+# 仅重试此前元信息抓取失败的 BV 号
 .\.venv\Scripts\python.exe run.py retry-failed
+```
 
-# 3. 主库一键转录与收口（Qwen3-ASR -> 声纹 -> 纠错 -> FTS5 优化）
+### 5.2 主库一键转录与收口流水线（`scripts/run_qwen3_correction.ps1`）
+
+- **项目位置**：`scripts/run_qwen3_correction.ps1`
+- **作用与内容**：按顺序自动串联 4 个阶段，并实时写入 UTF-8 日志 `data\tmp_asr\qwen3_correction.log`：
+  1. 用 `.venv-qwen-asr` 调用 `scripts/qwen3_backfill.py` 完成 GPU 转录（自动注入 `PYTORCH_CUDA_ALLOC_CONF`）；
+  2. 用 `.venv` 调用 `run.py score-voiceprints --limit 0` 为所有新转录分 P 跑 5-Prototype 声纹打分；
+  3. 用 `.venv` 调用 `run.py normalize-corpus` 执行 `v1.3` 专有名词纠错（跳过人工锁定行）；
+  4. 用 `.venv` 调用 `run.py optimize-db` 压缩 FTS5 索引并截断 WAL。
+- **核心参数**：`-Mode pending`（默认，仅转录新登记/未转录分 P）或 `all-non-qwen`（补齐库内所有非 Qwen3 分 P）；支持 `-Up`、`-Year`、`-Limit`、`-BatchSize 36`、`-MaxBatchSec 320`、`-MaxAlignTokens 3400`、`-Prefetch 4`、`-Shards 1`（**24GB Windows 桌面稳态保持 `-Shards 1`**）。
+
+```powershell
+# 【启动·常规追新收口】转录主库所有 pending 分 P 并自动完成声纹 + 纠错 + 优化
 powershell -ExecutionPolicy Bypass -File scripts\run_qwen3_correction.ps1 -Mode pending
-#   优雅暂停该手动脚本（当前分 P 完成后退出）：
+
+# 【启动·条件过滤】按成员 / 年份 / 数量小批试跑
+powershell -ExecutionPolicy Bypass -File scripts\run_qwen3_correction.ps1 -Mode pending -Up 沐霂 -Year 2026 -Limit 5
+
+# 【启动·全库查漏】补齐库内所有非 asr-qwen3-1.7b 的分 P
+powershell -ExecutionPolicy Bypass -File scripts\run_qwen3_correction.ps1 -Mode all-non-qwen
+
+# 【查看进度日志】实时查看最新 50 行日志
+Get-Content data\tmp_asr\qwen3_correction.log -Tail 50 -Encoding UTF8
+
+# 【优雅暂停】创建 PAUSE_QWEN3 哨兵：当前分 P 原子落库后停止，并跳过后续声纹与优化阶段
 New-Item -ItemType File -Force data\tmp_asr\PAUSE_QWEN3 | Out-Null
-#   恢复前手动删除暂停标记：
+
+# 【恢复续跑】必须先删除 PAUSE_QWEN3（手动流水线不会自动删除它），再重新运行启动命令，已完成分 P 自动跳过
+Remove-Item -Force -ErrorAction SilentlyContinue data\tmp_asr\PAUSE_QWEN3
+powershell -ExecutionPolicy Bypass -File scripts\run_qwen3_correction.ps1 -Mode pending
+
+# 【强制中止】前台按 Ctrl+C；后台则查 PID 强杀（当前未完成分 P 不污染库，可顺手清理残余临时 WAV）
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'run_qwen3_correction|qwen3_backfill' } | Select-Object ProcessId, Name, CommandLine | Format-List
+Stop-Process -Id <PID> -Force
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue data\tmp_asr\qwen3_wav\*
+```
+
+### 5.3 底层 Qwen3-ASR 引擎直调（`scripts/qwen3_backfill.py`）
+
+- **项目位置**：`scripts/qwen3_backfill.py`（核心分句与对齐逻辑位于 `sixiwanzi_corpus/qwen_segmenter.py`）
+- **作用与内容**：独立执行本地 GPU `Qwen3-ASR-1.7B` + 向量化能量 VAD + `Qwen3-ForcedAligner-0.6B` 逐字时间戳对齐 + 停顿切句防拉伸；支持按成员动态裁剪热词、歌回/外语自适应语种，以及默认跳过含人工校对锁定（`content_locked=1`）的分 P。**适合单场测试或指定分 P 强制重录**。
+- **必需环境**：必须使用 **`.venv-qwen-asr\Scripts\python.exe`**，并先设置 `PYTORCH_CUDA_ALLOC_CONF` 防止 Windows WDDM 显存膨胀。
+
+```powershell
+# 【前置环境变量】（同一终端只需执行一次）
+$env:PYTHONIOENCODING = "utf-8"
+$env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"
+
+# 【启动·单场/单分 P 强制重录】（--force 覆盖已有 qwen3 结果；若需连人工锁定分 P 一起重录，额外加 --force-locked）
+.\.venv-qwen-asr\Scripts\python.exe scripts\qwen3_backfill.py --bvid BV1xxxxxxxxx --page 1 --force
+
+# 【启动·仅转录 pending】（不自动跑声纹与纠错，适合分步调试）
+.\.venv-qwen-asr\Scripts\python.exe scripts\qwen3_backfill.py --mode pending --limit 5
+
+# 【优雅暂停 / 恢复】与 5.2 共用同一个哨兵文件 data\tmp_asr\PAUSE_QWEN3
+New-Item -ItemType File -Force data\tmp_asr\PAUSE_QWEN3 | Out-Null
+# 恢复前删除哨兵：
 Remove-Item -Force -ErrorAction SilentlyContinue data\tmp_asr\PAUSE_QWEN3
 
-# 4. 单独执行后处理步骤
-.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0     # 仅对未打分分 P 跑 GPU 声纹（暂停：创建 data\tmp_asr\PAUSE_SV）
-.\.venv\Scripts\python.exe run.py normalize-corpus                # 按 v1.3 规则做 FTS5 探针纠错（加 --dry-run 仅预览）
-.\.venv\Scripts\python.exe run.py optimize-db                     # 压缩 FTS5 索引并截断 WAL
+# 【强制中止】前台按 Ctrl+C；后台按 PID 强杀（详见 5.2）。注意：单场重录完成后建议补跑一次该场的声纹与全库纠错。
+```
 
-# 5. 软隐藏已失效或不需要展示的视频/分 P（1=恢复可见，0=隐藏）
-.\.venv\Scripts\python.exe run.py set-visibility BV1xxxxxxxxx 0
+### 5.4 5-Prototype CAM++ GPU 声纹打分与模板校准
+
+- **项目位置**：
+  - 核心引擎与打分：`sixiwanzi_corpus/voiceprint.py`（通过 `run.py score-voiceprints` / `run.py enroll-voiceprint` 调用，使用 `.venv`）
+  - 声纹模板配置：`config/voiceprints.json`（4 位成员 × 5 原型 + 独立阈值）
+  - 阈值校准脚本：`scripts/calibrate_voiceprint.py`（只读库中人工锁定样本 `speaker_locked=1`，网格搜索最优 F1 阈值）
+  - 多原型升级脚本：`scripts/upgrade_voiceprints.py`（跨年代 5 原型重建 + 零泄露留出集验证）
+- **作用与内容**：使用阿里 3D-Speaker CAM++ ONNX 模型（CUDA GPU 优先）区分主播原声（`host`）、混合插嘴（`mixed`）与外部音轨（`external`）；已实测单机 B 站带宽与 GIL 瓶颈下推荐默认 `--prefetch 3 --batch-size 64`，无需盲目调高。
+- **优雅暂停特性**：创建 `data\tmp_asr\PAUSE_SV` 后，当前分 P 原子落库即退出并**自动删除 `PAUSE_SV`**（启动时也会自动清理残留 `PAUSE_SV`），下次重跑自动跳过 `voiceprint_status='done'`。
+
+```powershell
+# 【启动·全量未打分分 P 跑声纹】（--limit 0 表示全部未打分；默认 --device auto --prefetch 3 --batch-size 64）
+.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0
+
+# 【启动·指定 BV / 分 P / 成员 / 强制重跑】
+.\.venv\Scripts\python.exe run.py score-voiceprints --bvid BV1xxxxxxxxx --page 1 --force
+.\.venv\Scripts\python.exe run.py score-voiceprints --up 又一 --re-only --limit 20
+
+# 【优雅暂停】当前分 P 落库后安全退出，并自动清理 PAUSE_SV（无需手动删标记）
+New-Item -ItemType File -Force data\tmp_asr\PAUSE_SV | Out-Null
+
+# 【恢复续跑】直接重新执行启动命令即可自动续接剩余分 P
+.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0
+
+# 【强制中止】前台按 Ctrl+C（会安全停止预取线程并保留已完成分 P）；后台查 PID 强杀：
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'score-voiceprints' } | Select-Object ProcessId, Name, CommandLine | Format-List
+Stop-Process -Id <PID> -Force
+
+# ── 声纹阈值校准与模板维护（低频专项）──
+# 1. 仅评估人工锁定样本（speaker_locked=1）建议的新阈值（只读不改配置）
+.\.venv\Scripts\python.exe scripts\calibrate_voiceprint.py --min-samples 20
+#    确认效果提升后正式写入 config/voiceprints.json：
+.\.venv\Scripts\python.exe scripts\calibrate_voiceprint.py --min-samples 20 --apply
+
+# 2. 从单场干净片段更新某位成员主声纹模板
+.\.venv\Scripts\python.exe run.py enroll-voiceprint 沐霂 --bvid BV1xxxxxxxxx --page 1 --start 10:00 --end 15:00
+
+# 3. 跨年代 5-Prototype 声纹模板重建与留出集验证（不加 --apply 仅评测，加 --apply 写回 JSON）
+.\.venv\Scripts\python.exe scripts\upgrade_voiceprints.py
 ```
 
 ---
 
-## 六、登录态、状态诊断与本地服务
+## 六、专有名词纠错、错词挖掘与人工校对机制
+
+### 6.1 三层纠错规则与全库批处理纠错（`normalizer.py` → `run.py normalize-corpus`）
+
+- **项目位置**：
+  - 规则配置：`config/correction_rules.json`（当前 `v1.3`）
+  - 纠错引擎：`sixiwanzi_corpus/normalizer.py`（通过 `run.py normalize-corpus` 调用，使用 `.venv`）
+  - 索引维护：`sixiwanzi_corpus/db.py`（通过 `run.py optimize-db` 调用，使用 `.venv`）
+- **作用与内容**：
+  - **Tier 1 / Tier 2（自动替换）**：基于 FTS5 探针秒级定位候选字幕，按带上下文边界保护的正则批量修正四禧丸子人名、粉丝名、B 站黑话（严格跳过人工校对锁定行 `content_locked=1`）。
+  - **Tier 3（检索模糊扩展）**：高歧义同音词不直接改库，而是在检索阶段动态做同音扩展召回。
+- **暂停 / 中止说明**：
+  - `normalize-corpus` 默认每 `500` 条提交一次事务，通常几秒内完成；无须哨兵文件，前台按 `Ctrl+C` 可随时安全中止，再次执行即幂等续跑。
+  - `optimize-db` 耗时约 5~15 秒，执行 FTS5 合并与 WAL checkpoint，**切勿在执行中途强行 kill**，等待其自然返回即可。
 
 ```powershell
-# 检查 / 扫码续期 B 站 Cookie（拉取音频流建议保持有效登录态）
+# 【预览试跑·推荐先跑】仅统计命中与修改样例，不写数据库
+.\.venv\Scripts\python.exe run.py normalize-corpus --dry-run
+
+# 【正式执行】按 config/correction_rules.json 对全库执行专有名词纠错（跳过 content_locked=1）
+.\.venv\Scripts\python.exe run.py normalize-corpus
+
+# 【大批量纠错后收口】压缩优化 FTS5 索引并截断 WAL（勿中途强杀）
+.\.venv\Scripts\python.exe run.py optimize-db
+```
+
+### 6.2 全库只读同音错词自动挖掘（`scripts/mine_correction_rules.py`）
+
+- **项目位置**：`scripts/mine_correction_rules.py`（使用 `.venv`）
+- **作用与内容**：以 SQLite **只读 URI 模式（`mode=ro`）** 遍历预设的同音/近音探针词表，统计全库 FTS5 命中次数、抽取语境样例，并自动标注每条候选词的状态（`in_replace` 已在替换规则 / `in_fuzzy` 已在模糊词组 / `NEW_CANDIDATE` 新发现高频错词）。**可与后台写入安全并发，不锁库、不写库**。
+- **中止说明**：纯只读扫描，随时可 `Ctrl+C` 或强杀，零副作用。
+
+```powershell
+# 【启动·终端直接查看】扫描全库命中 >= 15 次的同音错词候选与样例
+.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15
+
+# 【启动·导出 JSON 报告】便于复核与归档
+.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15 --out data\tmp_asr\qwen3_mined_rules.json
+```
+
+#### 规则升级标准闭环（新增纠错词推荐流程）
+1. 跑 `mine_correction_rules.py --min-hits 15` 发现 `NEW_CANDIDATE` 高频错词并抽检语境样例（确认有无常规词误杀风险，例如 `男友神仙`、`甜豆宝宝`）；
+2. 将高置信词（带边界正则保护）写入 `config/correction_rules.json` 的 `replace_rules`，歧义词写入 `fuzzy_groups`；
+3. 先跑 `run.py normalize-corpus --dry-run` 核对受影响条数与样例；
+4. 确认无误后依次执行 `run.py normalize-corpus` → `run.py optimize-db` → `.\.venv\Scripts\python.exe -m pytest -q`。
+
+### 6.3 本地人工校对台与规则沉淀（`run.py serve`）
+
+- **项目位置**：`backend/app.py` + `backend/routers/admin.py` + `backend/debug_console.html`（通过 `run.py serve` 启动，使用 `.venv`）
+- **作用与内容**：启动本地 FastAPI 后端与前端界面：
+  - 公开检索页：`http://127.0.0.1:8000/`
+  - 本地后台人工校对与运维台：`http://127.0.0.1:8000/admin`（等价路由 `/debug`、`/ui`；云端公网模式已彻底禁用）
+  - 在 `/admin` 修改字幕后自动标记 `content_locked=1`（防止后续转录与批量纠错覆盖）；修正说话人后自动标记 `speaker_locked=1`（可直接喂给 `scripts/calibrate_voiceprint.py` 自动校准声纹阈值）。
+
+```powershell
+# 【启动】本地完整模式（含公开检索页 + /admin 校对台，默认 127.0.0.1:8000）
+.\.venv\Scripts\python.exe run.py serve
+
+# 【启动·模拟云端只读模式】关闭所有 admin 接口与 /admin 页面
+.\.venv\Scripts\python.exe run.py serve --public-only
+
+# 【中止】前台终端直接按 Ctrl+C；若在后台运行，按监听端口/进程查杀：
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'run\.py\s+serve|uvicorn' } | Select-Object ProcessId, Name, CommandLine | Format-List
+Stop-Process -Id <PID> -Force
+```
+
+---
+
+## 七、登录态、状态诊断、可见性与测试
+
+```powershell
+# 1. 检查 / 扫码续期 B 站 Cookie（拉取音频流建议保持有效登录态）
 .\.venv\Scripts\python.exe run.py check-auth
 .\.venv\Scripts\python.exe run.py login
 
-# 查看主库统计（体积 / 分 P 数 / 字幕数 / 最新收录录播）
+# 2. 查看主库统计（体积 / 分 P 数 / 字幕数 / 最新收录录播）
 .\.venv\Scripts\python.exe run.py stats
 
-# 查看最近自动同步运行日志（最新 60 行）
-Get-Content data\tmp_asr\auto_sync.log -Tail 60 -Encoding UTF8
+# 3. 详细核对主库各转录源与声纹覆盖分布（只读 SQLite 快查）
+@'
+import sqlite3
+conn = sqlite3.connect("file:data/sixiwanzi_subtitles.db?mode=ro", uri=True)
+print("subtitle_status/lan:", conn.execute("SELECT subtitle_status, subtitle_lan, COUNT(*) FROM videos GROUP BY 1,2 ORDER BY 3 DESC").fetchall())
+print("voiceprint_status:  ", conn.execute("SELECT voiceprint_status, COUNT(*) FROM videos WHERE subtitle_status='ok' GROUP BY 1").fetchall())
+print("locked rows:        ", conn.execute("SELECT SUM(content_locked), SUM(speaker_locked) FROM subtitles").fetchone())
+'@ | .\.venv\Scripts\python.exe -
 
-# 查看 GPU 显存与占用情况
+# 4. 查看最近日志（自动同步 / 手动 Qwen3 收口）
+Get-Content data\tmp_asr\auto_sync.log -Tail 60 -Encoding UTF8
+Get-Content data\tmp_asr\qwen3_correction.log -Tail 60 -Encoding UTF8
+
+# 5. 查看当前暂停哨兵与 GPU 显存占用
+Get-ChildItem data\tmp_asr\PAUSE_* -ErrorAction SilentlyContinue | Select-Object Name, LastWriteTime
 nvidia-smi
 
-# 启动本地 Web 服务（公开检索页: http://127.0.0.1:8000/ ；本地后台校对台: http://127.0.0.1:8000/admin）
-.\.venv\Scripts\python.exe run.py serve
+# 6. 软隐藏已失效或不需要展示的视频/分 P（1=恢复可见，0=隐藏；可加 --page 1 仅操作单分 P）
+.\.venv\Scripts\python.exe run.py set-visibility BV1xxxxxxxxx 0
 
-# 运行全量自动化单元测试（务必用 .venv Python 的 -m pytest）
+# 7. 运行全量自动化单元测试（务必用 .venv Python 的 -m pytest）
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
 ---
 
-## 七、云端热同步（当前暂缓，后续启用参考）
+## 八、云端热同步（当前暂缓，后续启用参考）
 
 | 脚本位置 | 用途 | 常用命令 |
 | :--- | :--- | :--- |
-| `scripts/sync_to_cloud.ps1` | 将本地主库新增/改动分 P 差量热同步至云端只读库（零停服） | `powershell -ExecutionPolicy Bypass -File scripts\sync_to_cloud.ps1 -SyncOnly`（仅同步本地已有增量，不重复抓取转录） |
+| `scripts/sync_to_cloud.ps1` | 将本地主库新增/改动分 P 差量热同步至云端只读库（零停服；不加 `-SyncOnly` 时会先执行本地追新+转录+声纹+纠错） | `powershell -ExecutionPolicy Bypass -File scripts\sync_to_cloud.ps1 -SyncOnly`（仅同步本地已有增量，不重复抓取转录） |
 | `scripts/deploy_code_only.ps1` | 仅发布最新代码与公告 `config/announcements.json` 并重启云端服务（不动云端数据库） | `powershell -ExecutionPolicy Bypass -File scripts\deploy_code_only.ps1` |
+
+---
+
+## 九、常用口头指令 → 对应脚本速查
+
+后续可直接按左侧场景提出要求，按右侧对应规范命令执行：
+
+| 你想执行的操作 | 对应脚本 / 命令 |
+| :--- | :--- |
+| **查定时同步状态和缓存库积压** | `scripts\manage_auto_sync_task.ps1 -Action status` |
+| **立刻后台/前台追新同步一次** | 后台：`manage_auto_sync_task.ps1 -Action run` / 前台：`scripts\auto_sync.ps1 -Limit 10` |
+| **暂停当前自动同步并释放显卡** | `scripts\pause_auto_sync.ps1`（优雅落库即退，无需手动恢复） |
+| **紧急强杀全部本地转录/声纹进程** | `Stop-ScheduledTask "SiXiWanZi-AutoSync"` + 查 PID `Stop-Process -Id <PID> -Force`（见第二节） |
+| **补录单个民间录播 / 非列表视频** | `.\.venv\Scripts\python.exe run.py backfill-video <BV或链接> --up <成员> --note "..."` |
+| **手动把主库 pending 跑完转录+声纹+纠错** | `powershell -ExecutionPolicy Bypass -File scripts\run_qwen3_correction.ps1 -Mode pending` |
+| **暂停 / 恢复手动 Qwen3 流水线** | 暂停：创建 `data\tmp_asr\PAUSE_QWEN3`；恢复：删除该文件后重跑 |
+| **单独强制重录某个 BV 的某一 P** | `.venv-qwen-asr` 跑 `scripts\qwen3_backfill.py --bvid <BV> --page <P> --force`（先设 `PYTORCH_CUDA_ALLOC_CONF`） |
+| **只补跑未打分分 P 的 GPU 声纹** | `.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0`（优雅暂停：创建 `data\tmp_asr\PAUSE_SV`） |
+| **扫描全库挖掘新同音错词** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15` |
+| **预览并执行全库专有名词纠错** | 先 `run.py normalize-corpus --dry-run`，再 `run.py normalize-corpus` + `run.py optimize-db` |
+| **用人工校对样本校准声纹阈值** | 先 `scripts\calibrate_voiceprint.py`，确认提升后加 `--apply` |
+| **启动本地网页和 `/admin` 人工校对台** | `.\.venv\Scripts\python.exe run.py serve`（`Ctrl+C` 中止） |
