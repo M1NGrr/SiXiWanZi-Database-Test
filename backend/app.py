@@ -43,6 +43,7 @@ def create_app(
     db_path: Optional[str | Path] = None,
     *,
     enable_admin: Optional[bool] = None,
+    rules_path: Optional[str | Path] = None,
 ) -> FastAPI:
     if enable_admin is None:
         enable_admin = os.getenv("ZJ_ENABLE_ADMIN", "1").strip().lower() not in (
@@ -69,7 +70,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=_parse_cors_origins(),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"] if enable_admin else ["GET", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] if enable_admin else ["GET", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -78,7 +79,9 @@ def create_app(
 
     # 2. 本地私有管理 API 与运维调试台（仅本地模式挂载，云端部署默认彻底关闭）
     if enable_admin:
-        app.include_router(build_admin_router(db))
+        app.include_router(
+            build_admin_router(db, rules_path=Path(rules_path) if rules_path else None)
+        )
 
         @app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
         @app.get("/debug", response_class=HTMLResponse, include_in_schema=False)

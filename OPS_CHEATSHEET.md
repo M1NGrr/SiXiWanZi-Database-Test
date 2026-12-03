@@ -1,7 +1,7 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `eb5e2ac`（2026-12-03）  
+> **最后核对基线**：`main` @ `3011e36`+（2026-12-04）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
@@ -104,7 +104,7 @@ Stop-Process -Id <PID> -Force
 
 ## 四、单视频主动补录（民间录播 / 非官方回放列表）
 
-- **代码位置**：`sixiwanzi_corpus/manual_backfill.py`（CLI：`run.py backfill-video`；私有 API：`POST /api/v1/admin/videos/backfill`，不在公开前端外显）
+- **代码位置**：`sixiwanzi_corpus/manual_backfill.py`（CLI：`run.py backfill-video`；本地后台 Web 入口：`http://127.0.0.1:8000/debug` →「抓取与运维」→「3. 单视频主动补录」；私有 API：`POST /api/v1/admin/videos/backfill`，不在公开前端 `/` 外显）
 - **作用与内容**：添加未进入官方「直播回放」列表的视频（含民间录播组投稿），默认**按 B 站投稿时间插入时间轴**，一键串行完成元信息登记 → `Qwen3-ASR-1.7B` 转录 → `5-Prototype` 声纹打分 → `v1.3` 词表纠错 → `FTS5` 优化，不影响定时增量机制。
 - **暂停 / 中止**：前台执行时可用 `Ctrl+C` 中止，或在转录/声纹阶段分别创建 `data\tmp_asr\PAUSE_QWEN3` / `data\tmp_asr\PAUSE_SV` 优雅停止；已落库分 P 原子保留，重新运行同一命令即可续接（加 `--force` 强制重跑）。
 
@@ -261,6 +261,7 @@ Stop-Process -Id <PID> -Force
 - **作用与内容**：
   - **Tier 1 / Tier 2（自动替换）**：基于 FTS5 探针秒级定位候选字幕，按带上下文边界保护的正则批量修正四禧丸子人名、粉丝名、B 站黑话（严格跳过人工校对锁定行 `content_locked=1`）。
   - **Tier 3（检索模糊扩展）**：高歧义同音词不直接改库，而是在检索阶段动态做同音扩展召回。
+  - **自动热重载**：`normalizer.py` 按 `config/correction_rules.json` 文件 `mtime/size` 自动缓存，无论在 `/admin` 面板编辑还是直接手改 JSON 均即时生效，无需重启 `run.py serve`。
 - **暂停 / 中止说明**：
   - `normalize-corpus` 默认每 `500` 条提交一次事务，通常几秒内完成；无须哨兵文件，前台按 `Ctrl+C` 可随时安全中止，再次执行即幂等续跑。
   - `optimize-db` 耗时约 5~15 秒，执行 FTS5 合并与 WAL checkpoint，**切勿在执行中途强行 kill**，等待其自然返回即可。
@@ -303,6 +304,7 @@ Stop-Process -Id <PID> -Force
   - 公开检索页：`http://127.0.0.1:8000/`
   - 本地后台人工校对与运维台：`http://127.0.0.1:8000/admin`（等价路由 `/debug`、`/ui`；云端公网模式已彻底禁用）
   - 在 `/admin` 修改字幕后自动标记 `content_locked=1`（防止后续转录与批量纠错覆盖）；修正说话人后自动标记 `speaker_locked=1`（可直接喂给 `scripts/calibrate_voiceprint.py` 自动校准声纹阈值）。
+  - 在 `/admin`「错词表管理」页可直接**查看、筛选、预览命中、新建、编辑、删除** `config/correction_rules.json` 中的全部自动替换规则（Tier 1 / Tier 2 正则边界、成员/日期约束）与 Tier 3 同音模糊搜索词组，并支持单规则/全库清洗（接口：`/api/v1/admin/rules`、`/rules/replace/*`、`/rules/fuzzy/*`、`/rules/normalize`）。
 
 ```powershell
 # 【启动】本地完整模式（含公开检索页 + /admin 校对台，默认 127.0.0.1:8000）

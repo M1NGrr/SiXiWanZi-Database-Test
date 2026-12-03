@@ -9,6 +9,7 @@ import base64
 import io
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import qrcode
@@ -26,9 +27,17 @@ from sixiwanzi_corpus.manual_backfill import (
     parse_override_pub_date,
 )
 from sixiwanzi_corpus.normalizer import (
+    DEFAULT_RULES_PATH,
+    add_fuzzy_group,
     append_literal_replace_rule,
+    delete_fuzzy_group,
+    delete_replace_rule,
+    get_correction_rules,
     preview_literal_replace_rule,
+    preview_replace_rule,
     run_corpus_normalization,
+    update_fuzzy_group,
+    upsert_replace_rule,
 )
 from sixiwanzi_corpus.search import build_bilibili_jump_url, format_sec_hms
 
@@ -108,6 +117,29 @@ class LiteralRuleRequest(BaseModel):
     apply_corpus: bool = Field(default=True, description="写入规则后是否立即执行全库批量修复")
 
 
+class ReplaceRuleRequest(BaseModel):
+    id: Optional[str] = Field(default=None, max_length=64, description="可选规则 ID（不填则自动生成）")
+    tier: int = Field(default=1, ge=1, le=2, description="1=全局/低歧义替换，2=带上下文边界保护正则")
+    target: str = Field(..., min_length=1, max_length=80, description="规范目标词")
+    pattern: str = Field(..., min_length=1, max_length=500, description="Python 正则匹配表达式")
+    fts_probes: List[str] = Field(..., min_length=1, description="用于 FTS5 快速初筛的探针词列表")
+    up_names: List[str] = Field(default_factory=list, description="可选：仅对指定成员生效，留空则全员生效")
+    min_pub_date: Optional[str] = Field(default=None, description="可选：起始发布日期 YYYY-MM-DD")
+    max_pub_date: Optional[str] = Field(default=None, description="可选：截止发布日期 YYYY-MM-DD")
+    ignore_case: bool = Field(default=False, description="是否忽略英文大小写")
+    note: str = Field(default="", max_length=300, description="规则说明备注")
+    apply_corpus: bool = Field(default=False, description="保存规则后是否立即仅对该规则执行全库清洗")
+
+
+class NormalizeRunRequest(BaseModel):
+    dry_run: bool = Field(default=True, description="True=仅预览影响条数与样例，False=实际落库")
+    rule_id: Optional[str] = Field(default=None, description="可选：仅针对某一条规则运行清洗")
+
+
+class FuzzyGroupRequest(BaseModel):
+    terms: List[str] = Field(..., min_length=2, description="同音/别称模糊搜索词组（至少 2 个词条）")
+
+
 def _normalize_cookie_input(raw: str) -> str:
     text = (raw or "").strip()
     if "=" not in text and text:
@@ -126,8 +158,9 @@ def _make_qr_svg_data_uri(url: str) -> str:
     return f"data:image/svg+xml;base64,{b64}"
 
 
-def build_admin_router(db: CorpusDB) -> APIRouter:
+def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> APIRouter:
     router = APIRouter(prefix="/api/v1/admin", tags=["Local Admin API (Private)"])
+    eff_rules_path = Path(rules_path) if rules_path else DEFAULT_RULES_PATH
 
     ingest_lock = threading.Lock()
     ingest_state: Dict[str, Any] = {
@@ -499,6 +532,10 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @router.get("/rules", summary="读取当前错词表（自动替换规则 + 同音模糊搜索词组）")
+    def list_rules() -> Dict[str, Any]:
+        return get_correction_rules(rules_path=eff_rules_path)
+
     @router.post("/rules/preview-add", summary="预览新增高频错词全局替换规则对当前语料库的影响")
     def preview_add_rule(body: LiteralRuleRequest) -> Dict[str, Any]:
         try:
@@ -510,15 +547,139 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
     def apply_add_rule(body: LiteralRuleRequest) -> Dict[str, Any]:
         try:
             rule_res = append_literal_replace_rule(
-                body.wrong_term, body.right_term, note=body.note
+                body.wrong_term, body.right_term, note=body.note, rules_path=eff_rules_path
             )
             norm_res = (
-                run_corpus_normalization(db, dry_run=False)
+                run_corpus_normalization(
+                    db,
+                    dry_run=False,
+                    rules_path=eff_rules_path,
+                    only_rule_ids=[str(rule_res["rule_id"])] if rule_res.get("rule_id") else None,
+                )
                 if body.apply_corpus
                 else None
             )
             return {"status": "ok", "rule": rule_res, "normalization": norm_res}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/rules/replace/preview", summary="按完整规则（含正则/成员/日期约束）预览全库命中与样例")
+    def preview_replace_rule_endpoint(body: ReplaceRuleRequest) -> Dict[str, Any]:
+        try:
+            return preview_replace_rule(
+                db,
+                target=body.target,
+                pattern=body.pattern,
+                fts_probes=body.fts_probes,
+                tier=body.tier,
+                up_names=body.up_names or None,
+                min_pub_date=body.min_pub_date,
+                max_pub_date=body.max_pub_date,
+                ignore_case=body.ignore_case,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.post("/rules/replace", summary="新建一条完整自动替换规则并可选仅对该规则洗库")
+    def create_replace_rule_endpoint(body: ReplaceRuleRequest) -> Dict[str, Any]:
+        try:
+            res = upsert_replace_rule(
+                rule_id=body.id,
+                target=body.target,
+                pattern=body.pattern,
+                fts_probes=body.fts_probes,
+                tier=body.tier,
+                up_names=body.up_names or None,
+                min_pub_date=body.min_pub_date,
+                max_pub_date=body.max_pub_date,
+                ignore_case=body.ignore_case,
+                note=body.note,
+                rules_path=eff_rules_path,
+            )
+            norm_res = (
+                run_corpus_normalization(
+                    db,
+                    dry_run=False,
+                    rules_path=eff_rules_path,
+                    only_rule_ids=[str(res["rule"]["id"])],
+                )
+                if body.apply_corpus
+                else None
+            )
+            return {**res, "normalization": norm_res}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.put("/rules/replace/{rule_id}", summary="编辑已有自动替换规则并可选仅对该规则洗库")
+    def update_replace_rule_endpoint(rule_id: str, body: ReplaceRuleRequest) -> Dict[str, Any]:
+        try:
+            res = upsert_replace_rule(
+                existing_rule_id=rule_id,
+                rule_id=body.id or rule_id,
+                target=body.target,
+                pattern=body.pattern,
+                fts_probes=body.fts_probes,
+                tier=body.tier,
+                up_names=body.up_names or None,
+                min_pub_date=body.min_pub_date,
+                max_pub_date=body.max_pub_date,
+                ignore_case=body.ignore_case,
+                note=body.note,
+                rules_path=eff_rules_path,
+            )
+            norm_res = (
+                run_corpus_normalization(
+                    db,
+                    dry_run=False,
+                    rules_path=eff_rules_path,
+                    only_rule_ids=[str(res["rule"]["id"])],
+                )
+                if body.apply_corpus
+                else None
+            )
+            return {**res, "normalization": norm_res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.delete("/rules/replace/{rule_id}", summary="删除指定 ID 的自动替换规则")
+    def delete_replace_rule_endpoint(rule_id: str) -> Dict[str, Any]:
+        try:
+            return delete_replace_rule(rule_id, rules_path=eff_rules_path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @router.post("/rules/normalize", summary="手动触发全库（或单条规则）词表纠错预览/落库")
+    def run_normalize_endpoint(body: NormalizeRunRequest) -> Dict[str, Any]:
+        return run_corpus_normalization(
+            db,
+            dry_run=body.dry_run,
+            rules_path=eff_rules_path,
+            only_rule_ids=[body.rule_id] if body.rule_id else None,
+        )
+
+    @router.post("/rules/fuzzy", summary="新增一组 Tier 3 同音/别称模糊搜索词组")
+    def create_fuzzy_group_endpoint(body: FuzzyGroupRequest) -> Dict[str, Any]:
+        try:
+            return add_fuzzy_group(body.terms, rules_path=eff_rules_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.put("/rules/fuzzy/{group_index}", summary="编辑指定索引的 Tier 3 模糊搜索词组")
+    def update_fuzzy_group_endpoint(group_index: int, body: FuzzyGroupRequest) -> Dict[str, Any]:
+        try:
+            return update_fuzzy_group(group_index, body.terms, rules_path=eff_rules_path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @router.delete("/rules/fuzzy/{group_index}", summary="删除指定索引的 Tier 3 模糊搜索词组")
+    def delete_fuzzy_group_endpoint(group_index: int) -> Dict[str, Any]:
+        try:
+            return delete_fuzzy_group(group_index, rules_path=eff_rules_path)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     return router

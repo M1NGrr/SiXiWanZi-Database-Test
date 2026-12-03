@@ -169,6 +169,31 @@
     th { background: #f9fafb; font-weight: 600; color: #374151; }
     .diff-old { color: #b91c1c; background: #fef2f2; padding: 1px 5px; border-radius: 4px; text-decoration: line-through; }
     .diff-new { color: #047857; background: #ecfdf5; padding: 1px 5px; border-radius: 4px; font-weight: 600; }
+    .code-inline {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px; background: #f1f5f9; color: #0f172a; padding: 2px 6px;
+      border-radius: 5px; word-break: break-all; display: inline-block;
+    }
+    .probe-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+    .probe-tag {
+      font-size: 11.5px; padding: 1px 7px; border-radius: 999px;
+      background: #eff6ff; color: #1d4ed8; border: 1px solid #dbeafe;
+    }
+    .fuzzy-tag {
+      font-size: 12px; padding: 2px 8px; border-radius: 999px;
+      background: #f5f3ff; color: #6d28d9; border: 1px solid #ddd6fe;
+    }
+    .rule-form-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px; margin-top: 10px;
+    }
+    .rule-field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
+    .rule-field input, .rule-field select, .rule-field textarea {
+      padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 6px;
+      font-size: 13px; color: var(--text); background: #fff; font-family: inherit;
+    }
+    .rule-field textarea { min-height: 58px; resize: vertical; }
+    .rule-field .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
     .log-box {
       background: #0f172a; color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12px; line-height: 1.55; padding: 12px; border-radius: 8px;
@@ -204,7 +229,7 @@
   <div class="tabs">
     <button class="tab-btn active" id="tab-search" onclick="switchTab('search')">字幕检索与纠错</button>
     <button class="tab-btn" id="tab-review" onclick="switchTab('review')">集中校对台（声纹边界/时间轴）</button>
-    <button class="tab-btn" id="tab-rules" onclick="switchTab('rules')">错词规则沉淀</button>
+    <button class="tab-btn" id="tab-rules" onclick="switchTab('rules')">错词表管理</button>
     <button class="tab-btn" id="tab-edits" onclick="switchTab('edits')">校对历史与回滚</button>
     <button class="tab-btn" id="tab-videos" onclick="switchTab('videos')">已入库场次</button>
     <button class="tab-btn" id="tab-ingest" onclick="switchTab('ingest')">抓取与运维</button>
@@ -341,28 +366,166 @@
     </div>
   </section>
 
-  <!-- 3. 高频错词全局规则沉淀 -->
+  <!-- 3. 错词表管理（查看 / 预览 / 新增 / 编辑 / 删除 + 模糊搜索词组） -->
   <section id="view-rules" class="hidden">
     <div class="panel">
-      <h3 style="margin:0 0 6px;">高频 ASR 错词沉淀为全局规则（点修 → 面修）</h3>
-      <div style="font-size:13px;color:var(--muted);margin-bottom:12px;">
-        发现专有名词、黑话或成员昵称被系统性听错时（例如 <code>甜豆包 → 恬豆包</code>），可先预览全库影响条数，再一键写入 <code>config/correction_rules.json</code> 并批量修复存量字幕（自动跳过已人工锁定的条目）。
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px;margin-bottom:8px;">
+        <div>
+          <h3 style="margin:0 0 4px;">错词表管理（<code>config/correction_rules.json</code> · 修改即热重载）</h3>
+          <div style="font-size:12.5px;color:var(--muted);" id="rulesMetaDesc">
+            管理自动替换规则（Tier 1 全局 / Tier 2 语境正则）与同音模糊搜索词组（Tier 3）；支持预览全库命中、编辑与删除。
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn" onclick="openRuleEditor(null)">+ 新建高级/正则规则</button>
+          <button class="btn sec" onclick="runFullNormalize(true)">全库规则预览</button>
+          <button class="btn ok" onclick="runFullNormalize(false)">运行全库词表清洗</button>
+          <button class="btn sec" onclick="loadRules()">刷新错词表</button>
+        </div>
       </div>
-      <div class="filters-row" style="margin-top:0;">
-        <label>误识别错词：<input id="ruleWrong" type="text" placeholder="如：甜豆包" style="width:180px;" /></label>
-        <label>规范正确词：<input id="ruleRight" type="text" placeholder="如：恬豆包" style="width:180px;" /></label>
-        <label>规则备注：<input id="ruleNote" type="text" placeholder="可选说明" style="width:220px;" /></label>
-      </div>
-      <div class="filters-row">
-        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
-          <input id="ruleApplyCorpus" type="checkbox" checked />
-          保存规则后立即批量修复存量数据库
-        </label>
-        <button class="btn sec" onclick="previewGlobalRule()">1. 预览全库命中</button>
-        <button class="btn ok" onclick="applyGlobalRule()">2. 写入规则并生效</button>
+
+      <div style="padding-top:10px;border-top:1px dashed var(--border);">
+        <div style="font-size:12.5px;font-weight:600;color:var(--text);margin-bottom:6px;">快捷沉淀单条字面错词（点修 → 面修）：</div>
+        <div class="filters-row" style="margin-top:0;">
+          <label>误识别错词：<input id="ruleWrong" type="text" placeholder="如：甜豆包" style="width:170px;" /></label>
+          <label>规范正确词：<input id="ruleRight" type="text" placeholder="如：恬豆包" style="width:170px;" /></label>
+          <label>规则备注：<input id="ruleNote" type="text" placeholder="可选说明" style="width:210px;" /></label>
+          <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+            <input id="ruleApplyCorpus" type="checkbox" checked />
+            保存后立即清洗命中字幕
+          </label>
+          <button class="btn sec sm" onclick="previewGlobalRule()">1. 预览全库命中</button>
+          <button class="btn ok sm" onclick="applyGlobalRule()">2. 写入规则并生效</button>
+        </div>
       </div>
     </div>
+
+    <!-- 高级/正则规则编辑器（新建或编辑已有规则时展开） -->
+    <div id="ruleEditorPanel" class="panel hidden" style="border-color:var(--primary);background:#fbfdff;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h3 style="margin:0;font-size:15px;" id="ruleEditorTitle">新建自动替换规则</h3>
+        <button class="btn sec sm" onclick="closeRuleEditor()">关闭编辑器</button>
+      </div>
+      <div class="rule-form-grid">
+        <label class="rule-field">
+          <span>规则 ID（新建留空自动生成；仅字母/数字/下划线）</span>
+          <input id="edRuleId" type="text" class="mono" placeholder="例如：nick_example_t1" />
+        </label>
+        <label class="rule-field">
+          <span>层级 Tier</span>
+          <select id="edRuleTier">
+            <option value="1">Tier 1（全局低歧义自动替换）</option>
+            <option value="2">Tier 2（带语境/前后瞻边界保护正则）</option>
+          </select>
+        </label>
+        <label class="rule-field">
+          <span>规范目标词 (target) *</span>
+          <input id="edRuleTarget" type="text" placeholder="例如：又神" />
+        </label>
+      </div>
+      <div class="rule-form-grid" style="grid-template-columns:1fr 1fr;">
+        <label class="rule-field">
+          <span>匹配正则表达式 (pattern) *（支持 <code>(?&lt;!...)</code> / <code>(?!...)</code> 边界保护）</span>
+          <textarea id="edRulePattern" class="mono" placeholder="例如：(?&lt;!左)右神(?!经)|(?&lt;!男|女|朋|网)友神"></textarea>
+        </label>
+        <label class="rule-field">
+          <span style="display:flex;justify-content:space-between;align-items:center;">
+            <span>FTS5 探针词 (fts_probes) *（逗号、空格或换行分隔）</span>
+            <button type="button" class="link-btn" style="font-size:11.5px;" onclick="extractProbesFromPattern()">从字面正则提取 ↘</button>
+          </span>
+          <textarea id="edRuleProbes" placeholder="例如：右神, 友神"></textarea>
+        </label>
+      </div>
+      <div class="filters-row" style="margin-top:10px;">
+        <span>限定成员（不勾选=全员）：</span>
+        <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" class="ed-rule-up" value="沐霂" />沐霂</label>
+        <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" class="ed-rule-up" value="又一" />又一</label>
+        <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" class="ed-rule-up" value="恬豆" />恬豆</label>
+        <label style="display:inline-flex;align-items:center;gap:4px;"><input type="checkbox" class="ed-rule-up" value="梨安" />梨安</label>
+        <label style="margin-left:8px;">起始日期：<input id="edRuleMinDate" type="date" /></label>
+        <label>截止日期：<input id="edRuleMaxDate" type="date" /></label>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+          <input id="edRuleIgnoreCase" type="checkbox" />忽略英文大小写
+        </label>
+      </div>
+      <div class="filters-row" style="margin-top:10px;">
+        <label style="flex:1;min-width:260px;display:flex;align-items:center;gap:6px;">
+          <span>备注：</span>
+          <input id="edRuleNote" type="text" placeholder="说明规则来源与边界保护意图" style="flex:1;" />
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+          <input id="edRuleApplyCorpus" type="checkbox" />
+          保存后立即清洗该规则命中字幕
+        </label>
+        <button class="btn sec sm" onclick="previewEditorRule()">预览正则命中</button>
+        <button class="btn ok sm" onclick="saveEditorRule()">保存规则</button>
+      </div>
+    </div>
+
     <div id="rulePreviewBox" class="panel hidden"></div>
+
+    <!-- 自动替换规则列表 -->
+    <div class="panel" style="padding:14px 16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+        <div>
+          <b style="font-size:15px;">自动替换规则（Tier 1 / Tier 2）</b>
+          <span id="replaceRulesCount" style="font-size:12.5px;color:var(--muted);margin-left:8px;">加载中...</span>
+        </div>
+        <div class="filters-row" style="margin-top:0;">
+          <input id="ruleSearchInput" type="text" placeholder="筛选 ID / 目标词 / 探针 / 备注…" style="width:220px;" oninput="renderReplaceRulesTable()" />
+          <select id="ruleTierFilter" onchange="renderReplaceRulesTable()">
+            <option value="">全部层级</option>
+            <option value="1">仅 Tier 1</option>
+            <option value="2">仅 Tier 2（正则保护）</option>
+            <option value="manual">仅人工沉淀 (manual_*)</option>
+          </select>
+        </div>
+      </div>
+      <div style="overflow:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:170px;">规则 ID / 层级</th>
+              <th style="width:110px;">目标规范词</th>
+              <th>匹配正则 (pattern) &amp; FTS5 探针</th>
+              <th style="width:220px;">作用域 / 备注</th>
+              <th style="width:165px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="replaceRulesTbody">
+            <tr><td colspan="5" class="empty">正在加载错词表...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Tier 3 同音/别称模糊搜索词组 -->
+    <div class="panel" style="padding:14px 16px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+        <div>
+          <b style="font-size:15px;">同音 / 别称模糊搜索词组（Tier 3 · 不改原文，检索实时扩展）</b>
+          <span id="fuzzyGroupsCount" style="font-size:12.5px;color:var(--muted);margin-left:8px;"></span>
+        </div>
+        <div class="filters-row" style="margin-top:0;">
+          <input id="newFuzzyInput" type="text" placeholder="新增词组，用逗号或空格分隔（至少2词）" style="width:290px;" />
+          <button class="btn sm" onclick="addFuzzyGroupUi()">+ 新增模糊词组</button>
+        </div>
+      </div>
+      <div style="overflow:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:64px;">#</th>
+              <th>等价扩展词条（检索任一词自动 OR 扩展同组其余词）</th>
+              <th style="width:150px;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="fuzzyGroupsTbody">
+            <tr><td colspan="3" class="empty">正在加载模糊搜索词组...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </section>
 
   <!-- 4. 人工校对历史与一键回滚 -->
@@ -501,8 +664,63 @@
     </div>
 
     <div class="panel">
+      <h3 style="margin:0 0 6px;">3. 单视频主动补录（支持民间录播 / 未进官方回放列表）</h3>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">
+        支持粘贴裸 BV 号或完整 B 站链接，默认<b>按视频投稿时间</b>插入转录库时间轴，一键串联「登记 → Qwen3-ASR-1.7B 转录 → 5-Prototype 声纹打分 → 词表纠错 → FTS5 优化」（不影响官方回放列表定时增量；仅本地后台可见）。
+      </div>
+      <div class="filters-row" style="margin-top:0;">
+        <label style="flex:1;min-width:280px;display:flex;align-items:center;gap:6px;">
+          <span style="white-space:nowrap;">BV 号 / 链接：</span>
+          <input id="bfVideo" type="text" placeholder="例如 https://www.bilibili.com/video/BV1xxxxxxxxx/ 或 BV1xxxxxxxxx" style="flex:1;" />
+        </label>
+        <label>归属成员：
+          <select id="bfUp">
+            <option value="">自动识别（仅官方号）</option>
+            <option value="沐霂">沐霂</option>
+            <option value="又一">又一</option>
+            <option value="恬豆">恬豆</option>
+            <option value="梨安">梨安</option>
+          </select>
+          <span style="font-size:11.5px;color:var(--muted);">（民间录播必选）</span>
+        </label>
+      </div>
+      <div class="filters-row">
+        <label>指定分 P：
+          <input id="bfPages" type="text" placeholder="留空=全部，如 1,2" style="width:140px;" />
+        </label>
+        <label title="留空则严格使用 B 站视频投稿时间">覆写日期（可选）：
+          <input id="bfPubDate" type="date" />
+        </label>
+        <label style="flex:1;min-width:180px;display:flex;align-items:center;gap:6px;">
+          <span style="white-space:nowrap;">备注：</span>
+          <input id="bfNote" type="text" placeholder="可选，如：民间录播补档" style="flex:1;" />
+        </label>
+      </div>
+      <div class="filters-row">
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+          <input id="bfRegisterOnly" type="checkbox" onchange="onBackfillModeToggle()" />
+          仅登记待转录（不立即占 GPU）
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+          <input id="bfForce" type="checkbox" />
+          强制重录已有分 P
+        </label>
+        <button class="btn ok" id="startBackfillBtn" onclick="startManualBackfill()">开始主动补录</button>
+        <span id="backfillStatusText" style="font-size:13px;color:var(--muted);">空闲</span>
+        <button class="link-btn hidden" id="backfillJumpBtn" onclick="jumpToBackfilledVideo()">搜本场字幕 ↗</button>
+      </div>
+      <div style="margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <b style="font-size:13px;">主动补录实时日志</b>
+          <button class="btn sec" style="padding:4px 10px;font-size:12px;" onclick="pollBackfillStatus()">刷新状态</button>
+        </div>
+        <div id="backfillLog" class="log-box" style="max-height:240px;">暂无主动补录任务日志。</div>
+      </div>
+    </div>
+
+    <div class="panel">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <b>抓取实时日志</b>
+        <b>合集抓取实时日志</b>
         <button class="btn sec" style="padding:4px 10px;font-size:12px;" onclick="pollIngestStatus()">刷新日志</button>
       </div>
       <div id="ingestLog" class="log-box">暂无抓取任务日志。</div>
@@ -543,6 +761,8 @@ let ctxLastIdxMap = new Map();
 let edPageNum = 1;
 let qrTimer = null;
 let ingestTimer = null;
+let backfillTimer = null;
+let lastBackfillBvid = '';
 let toastTimer = null;
 
 function showToast(msg, isErr) {
@@ -755,9 +975,10 @@ function switchTab(tab) {
     document.getElementById('tab-' + name).classList.toggle('active', name === tab);
   }
   if (tab === 'review' && rvItems.length === 0) loadReviewQueue(1);
+  if (tab === 'rules') loadRules();
   if (tab === 'edits') loadEdits(1);
   if (tab === 'videos') loadVideos();
-  if (tab === 'ingest') { checkAuth(); pollIngestStatus(); }
+  if (tab === 'ingest') { checkAuth(); pollIngestStatus(); pollBackfillStatus(); }
 }
 
 function toggleUp(el) {
@@ -1211,7 +1432,319 @@ async function loadReviewQueue(page) {
   syncReviewBatchBar();
 }
 
-// ===== 3. 全局错词规则沉淀 =====
+// ===== 3. 错词表管理（查看 / 预览 / 新增 / 编辑 / 删除 + 模糊词组） =====
+let rulesDataCache = { version: '1.3', description: '', replace_rules: [], fuzzy_groups: [] };
+let editingRuleOriginId = null;
+let editingFuzzyIndex = null;
+
+function splitTermsInput(raw) {
+  return String(raw || '')
+    .split(/[,，、\n\r\t]+/)
+    .flatMap(part => part.trim().split(/\s+/))
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+async function loadRules() {
+  const r = await fetch('/api/v1/admin/rules', { cache: 'no-store' });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '加载错词表失败', true); return; }
+  rulesDataCache = data;
+  document.getElementById('rulesMetaDesc').textContent =
+    `版本 v${data.version || '1.3'} · 自动替换规则 ${data.replace_rules_count} 条 · 同音模糊词组 ${data.fuzzy_groups_count} 组` +
+    (data.description ? `（${data.description}）` : '');
+  renderReplaceRulesTable();
+  renderFuzzyGroupsTable();
+}
+
+function renderReplaceRulesTable() {
+  const q = (document.getElementById('ruleSearchInput')?.value || '').trim().toLowerCase();
+  const tierFilter = document.getElementById('ruleTierFilter')?.value || '';
+  const all = rulesDataCache.replace_rules || [];
+  const filtered = all.filter(r => {
+    if (tierFilter === '1' && Number(r.tier) !== 1) return false;
+    if (tierFilter === '2' && Number(r.tier) !== 2) return false;
+    if (tierFilter === 'manual' && !String(r.id || '').startsWith('manual_')) return false;
+    if (!q) return true;
+    const hay = [
+      r.id, r.target, r.pattern, (r.fts_probes || []).join(' '),
+      (r.up_names || []).join(' '), r.note || ''
+    ].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  document.getElementById('replaceRulesCount').textContent =
+    filtered.length === all.length ? `共 ${all.length} 条` : `匹配 ${filtered.length} / ${all.length} 条`;
+
+  const tbody = document.getElementById('replaceRulesTbody');
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">当前筛选条件下没有自动替换规则。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = filtered.map(r => {
+    const isManual = String(r.id || '').startsWith('manual_');
+    const tierBadge = Number(r.tier) === 2
+      ? '<span class="badge src-mixed">Tier 2 正则</span>'
+      : '<span class="badge up">Tier 1 全局</span>';
+    const manualBadge = isManual ? ' <span class="badge lock">人工沉淀</span>' : '';
+    const probesHtml = (r.fts_probes || []).map(p => `<span class="probe-tag">${esc(p)}</span>`).join('');
+    const scopes = [];
+    if (r.up_names && r.up_names.length) scopes.push(`仅限: ${r.up_names.join('/')}`);
+    if (r.min_pub_date || r.max_pub_date) scopes.push(`日期: ${r.min_pub_date || '*'} ~ ${r.max_pub_date || '*'}`);
+    if (r.ignore_case) scopes.push('忽略大小写');
+    const scopeHtml = scopes.length
+      ? `<div style="font-size:11.5px;color:var(--primary);margin-bottom:4px;">${esc(scopes.join(' · '))}</div>`
+      : '<div style="font-size:11.5px;color:var(--muted);margin-bottom:4px;">全员 · 全时段</div>';
+    const safeId = encodeURIComponent(r.id);
+    return `
+      <tr>
+        <td>
+          <div class="code-inline" style="margin-bottom:4px;">${esc(r.id)}</div>
+          <div>${tierBadge}${manualBadge}</div>
+        </td>
+        <td><b style="font-size:14px;color:var(--ok);">${esc(r.target)}</b></td>
+        <td>
+          <div><span class="code-inline">${esc(r.pattern)}</span></div>
+          <div class="probe-list">${probesHtml}</div>
+        </td>
+        <td>
+          ${scopeHtml}
+          <div style="font-size:12px;color:var(--muted);">${esc(r.note || '—')}</div>
+        </td>
+        <td style="white-space:nowrap;">
+          <button class="btn sec sm" onclick="previewExistingRule(decodeURIComponent('${safeId}'))">预览</button>
+          <button class="btn sec sm" onclick="openRuleEditor(decodeURIComponent('${safeId}'))">编辑</button>
+          <button class="btn danger sm" onclick="deleteExistingRule(decodeURIComponent('${safeId}'))">删除</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function openRuleEditor(ruleId) {
+  editingRuleOriginId = ruleId || null;
+  const panel = document.getElementById('ruleEditorPanel');
+  const titleEl = document.getElementById('ruleEditorTitle');
+  const idEl = document.getElementById('edRuleId');
+  const tierEl = document.getElementById('edRuleTier');
+  const targetEl = document.getElementById('edRuleTarget');
+  const patEl = document.getElementById('edRulePattern');
+  const probesEl = document.getElementById('edRuleProbes');
+  const minEl = document.getElementById('edRuleMinDate');
+  const maxEl = document.getElementById('edRuleMaxDate');
+  const icEl = document.getElementById('edRuleIgnoreCase');
+  const noteEl = document.getElementById('edRuleNote');
+  const applyEl = document.getElementById('edRuleApplyCorpus');
+
+  if (editingRuleOriginId) {
+    const found = (rulesDataCache.replace_rules || []).find(x => x.id === editingRuleOriginId);
+    if (!found) { showToast('未找到该规则', true); return; }
+    titleEl.textContent = `编辑自动替换规则：${found.id}`;
+    idEl.value = found.id;
+    tierEl.value = String(found.tier || 1);
+    targetEl.value = found.target || '';
+    patEl.value = found.pattern || '';
+    probesEl.value = (found.fts_probes || []).join(', ');
+    minEl.value = found.min_pub_date || '';
+    maxEl.value = found.max_pub_date || '';
+    icEl.checked = Boolean(found.ignore_case);
+    noteEl.value = found.note || '';
+    applyEl.checked = false;
+    const upSet = new Set(found.up_names || []);
+    document.querySelectorAll('.ed-rule-up').forEach(cb => { cb.checked = upSet.has(cb.value); });
+  } else {
+    titleEl.textContent = '新建自动替换规则（支持 Tier 1 字面 / Tier 2 正则边界）';
+    idEl.value = '';
+    tierEl.value = '1';
+    targetEl.value = '';
+    patEl.value = '';
+    probesEl.value = '';
+    minEl.value = '';
+    maxEl.value = '';
+    icEl.checked = false;
+    noteEl.value = '';
+    applyEl.checked = false;
+    document.querySelectorAll('.ed-rule-up').forEach(cb => { cb.checked = false; });
+  }
+  panel.classList.remove('hidden');
+  panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  targetEl.focus();
+}
+
+function closeRuleEditor() {
+  editingRuleOriginId = null;
+  document.getElementById('ruleEditorPanel').classList.add('hidden');
+}
+
+function extractProbesFromPattern() {
+  const pat = document.getElementById('edRulePattern').value.trim();
+  if (!pat) { showToast('请先填写匹配正则', true); return; }
+  // 去掉常见前后瞻/非捕获分组外壳，拆分顶层 | 供快速填充探针（复杂正则可再手动微调）
+  const stripped = pat
+    .replace(/\(\?<[=!][^)]*\)/g, '')
+    .replace(/\(\?[=!][^)]*\)/g, '')
+    .replace(/\(\?:/g, '')
+    .replace(/[()]/g, '')
+    .replace(/\\(.)/g, '$1');
+  const parts = Array.from(new Set(stripped.split('|').map(s => s.trim()).filter(Boolean)));
+  if (!parts.length) { showToast('未能自动提取探针，请手动填写', true); return; }
+  document.getElementById('edRuleProbes').value = parts.join(', ');
+  showToast(`已提取 ${parts.length} 个探针词，请确认无正则元字符`);
+}
+
+function collectEditorRulePayload() {
+  const upNames = Array.from(document.querySelectorAll('.ed-rule-up'))
+    .filter(cb => cb.checked)
+    .map(cb => cb.value);
+  return {
+    id: document.getElementById('edRuleId').value.trim() || null,
+    tier: parseInt(document.getElementById('edRuleTier').value || '1', 10),
+    target: document.getElementById('edRuleTarget').value.trim(),
+    pattern: document.getElementById('edRulePattern').value.trim(),
+    fts_probes: splitTermsInput(document.getElementById('edRuleProbes').value),
+    up_names: upNames,
+    min_pub_date: document.getElementById('edRuleMinDate').value || null,
+    max_pub_date: document.getElementById('edRuleMaxDate').value || null,
+    ignore_case: document.getElementById('edRuleIgnoreCase').checked,
+    note: document.getElementById('edRuleNote').value.trim(),
+    apply_corpus: document.getElementById('edRuleApplyCorpus').checked
+  };
+}
+
+function renderRulePreviewResult(titleHtml, matchedCount, lockedSkipped, extraText, samples) {
+  const box = document.getElementById('rulePreviewBox');
+  box.classList.remove('hidden');
+  const samplesHtml = (samples || []).length
+    ? samples.map(s => `
+        <div style="padding:6px 0;border-bottom:1px dashed #e5e7eb;font-size:13px;">
+          <span class="badge up">${esc(s.up)}</span>
+          ${s.bvid ? `<span style="color:var(--muted);">${esc(s.bvid)}${s.page ? ' P' + s.page : ''}${s.pub_date ? ' · ' + esc(s.pub_date) : ''}</span>` : ''}<br/>
+          <span class="diff-old">${esc(s.old)}</span> → <span class="diff-new">${esc(s.new)}</span>
+        </div>
+      `).join('')
+    : '<div style="color:var(--muted);font-size:13px;">当前存量库暂无待替换命中（规则仍可保留，供未来新入库自动纠错）。</div>';
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+      <div style="font-weight:600;">
+        ${titleHtml}：可修复 <b>${matchedCount}</b> 条字幕
+        ${lockedSkipped != null ? `（自动保护跳过人工锁定 ${lockedSkipped} 条${extraText || ''}）` : (extraText || '')}
+      </div>
+      <button class="btn sec sm" onclick="document.getElementById('rulePreviewBox').classList.add('hidden')">收起预览</button>
+    </div>
+    ${samplesHtml}
+  `;
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function previewRulePayload(payload, labelPrefix) {
+  if (!payload.target || !payload.pattern || !payload.fts_probes.length) {
+    showToast('目标词、匹配正则和至少 1 个探针词均为必填', true);
+    return;
+  }
+  showToast('正在通过 FTS5 扫描命中样例...');
+  const r = await fetch('/api/v1/admin/rules/replace/preview', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '规则预览失败', true); return; }
+  const extra = `，FTS 候选 ${data.candidate_count} 条，正则未命中/边界保护跳过 ${data.unchanged_protected} 条`;
+  renderRulePreviewResult(
+    `${labelPrefix} <code>${esc(payload.pattern)}</code> → <code>${esc(payload.target)}</code>`,
+    data.matched_count,
+    data.locked_skipped,
+    extra,
+    data.samples
+  );
+}
+
+async function previewEditorRule() {
+  await previewRulePayload(collectEditorRulePayload(), '规则预览');
+}
+
+async function previewExistingRule(ruleId) {
+  const found = (rulesDataCache.replace_rules || []).find(x => x.id === ruleId);
+  if (!found) { showToast('未找到该规则', true); return; }
+  await previewRulePayload({
+    id: found.id,
+    tier: found.tier || 1,
+    target: found.target,
+    pattern: found.pattern,
+    fts_probes: found.fts_probes || [],
+    up_names: found.up_names || [],
+    min_pub_date: found.min_pub_date || null,
+    max_pub_date: found.max_pub_date || null,
+    ignore_case: Boolean(found.ignore_case),
+    note: found.note || '',
+    apply_corpus: false
+  }, `规则 <code>${esc(found.id)}</code>`);
+}
+
+async function saveEditorRule() {
+  const payload = collectEditorRulePayload();
+  if (!payload.target || !payload.pattern || !payload.fts_probes.length) {
+    showToast('目标词、匹配正则和至少 1 个探针词均为必填', true);
+    return;
+  }
+  const isEdit = Boolean(editingRuleOriginId);
+  const url = isEdit
+    ? `/api/v1/admin/rules/replace/${encodeURIComponent(editingRuleOriginId)}`
+    : '/api/v1/admin/rules/replace';
+  const method = isEdit ? 'PUT' : 'POST';
+  if (payload.apply_corpus && !window.confirm(`确认保存规则「${payload.target}」并立即清洗存量库中该规则命中的字幕？`)) {
+    return;
+  }
+  const r = await fetch(url, {
+    method,
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '保存规则失败', true); return; }
+  const normMsg = data.normalization ? `，立即修正 ${data.normalization.updated} 条字幕` : '';
+  showToast(`规则 ${data.rule.id} 已${isEdit ? '更新' : '创建'}${normMsg} ✓`);
+  closeRuleEditor();
+  await loadRules();
+}
+
+async function deleteExistingRule(ruleId) {
+  const found = (rulesDataCache.replace_rules || []).find(x => x.id === ruleId);
+  const hint = found ? `（${found.pattern} → ${found.target}）` : '';
+  if (!window.confirm(`确认删除自动替换规则「${ruleId}」${hint}？\n\n提示：删除后将不再对后续新入库或清洗生效，但不会自动撤回历史上已替换入库的文字。`)) {
+    return;
+  }
+  const r = await fetch(`/api/v1/admin/rules/replace/${encodeURIComponent(ruleId)}`, { method: 'DELETE' });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '删除规则失败', true); return; }
+  showToast(`已删除规则 ${ruleId} ✓`);
+  if (editingRuleOriginId === ruleId) closeRuleEditor();
+  await loadRules();
+}
+
+async function runFullNormalize(dryRun) {
+  if (!dryRun && !window.confirm('确认按当前错词表全部规则执行一次全库批量清洗（自动跳过人工锁定行）？')) return;
+  showToast(dryRun ? '正在预览全库词表纠错命中...' : '正在执行全库词表纠错...');
+  const r = await fetch('/api/v1/admin/rules/normalize', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ dry_run: dryRun })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '执行失败', true); return; }
+  renderRulePreviewResult(
+    dryRun ? '全库词表纠错预览' : '全库词表纠错已落库',
+    data.updated,
+    null,
+    `（候选 ${data.candidates} 条，跳过/保护 ${data.unchanged_protected} 条，去重 ${data.dedup_deleted} 条，耗时 ${data.elapsed_sec}s）`,
+    data.samples
+  );
+  if (!dryRun) {
+    showToast(`全库清洗完成，修正 ${data.updated} 条 ✓`);
+    loadStats();
+  }
+}
+
 async function previewGlobalRule() {
   const wrong = document.getElementById('ruleWrong').value.trim();
   const right = document.getElementById('ruleRight').value.trim();
@@ -1223,23 +1756,13 @@ async function previewGlobalRule() {
   });
   const data = await r.json();
   if (!r.ok) { showToast(data.detail || '预览失败', true); return; }
-  const box = document.getElementById('rulePreviewBox');
-  box.classList.remove('hidden');
-  const samplesHtml = (data.samples || []).length
-    ? data.samples.map(s => `
-        <div style="padding:6px 0;border-bottom:1px dashed #e5e7eb;font-size:13px;">
-          <span class="badge up">${esc(s.up)}</span> <span style="color:var(--muted);">${esc(s.bvid)}</span><br/>
-          <span class="diff-old">${esc(s.old)}</span> → <span class="diff-new">${esc(s.new)}</span>
-        </div>
-      `).join('')
-    : '<div style="color:var(--muted);font-size:13px;">当前存量库暂无待替换命中（仍可写入规则，供未来新入库自动纠错）。</div>';
-  box.innerHTML = `
-    <div style="font-weight:600;margin-bottom:8px;">
-      预览结果：<code>${esc(data.wrong_term)}</code> → <code>${esc(data.right_term)}</code>，
-      可修复 <b>${data.matched_count}</b> 条字幕（自动保护跳过已人工锁定 ${data.locked_skipped} 条）
-    </div>
-    ${samplesHtml}
-  `;
+  renderRulePreviewResult(
+    `预览结果：<code>${esc(data.wrong_term)}</code> → <code>${esc(data.right_term)}</code>`,
+    data.matched_count,
+    data.locked_skipped,
+    '',
+    data.samples
+  );
 }
 
 async function applyGlobalRule() {
@@ -1248,7 +1771,7 @@ async function applyGlobalRule() {
   const note = document.getElementById('ruleNote').value.trim();
   const applyCorpus = document.getElementById('ruleApplyCorpus').checked;
   if (!wrong || !right) { showToast('请先输入错词和规范词', true); return; }
-  if (!window.confirm(`确认将「${wrong} → ${right}」写入 config/correction_rules.json${applyCorpus ? ' 并立即全库批量修复' : ''}？`)) return;
+  if (!window.confirm(`确认将「${wrong} → ${right}」写入 config/correction_rules.json${applyCorpus ? ' 并立即清洗命中字幕' : ''}？`)) return;
   const r = await fetch('/api/v1/admin/rules/apply-add', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1257,11 +1780,105 @@ async function applyGlobalRule() {
   const data = await r.json();
   if (!r.ok) { showToast(data.detail || '写入规则失败', true); return; }
   const nUpdated = data.normalization ? data.normalization.updated : 0;
-  showToast(`规则已保存 (${data.rule.status})，全库修正 ${nUpdated} 条 ✓`);
+  showToast(`规则已保存 (${data.rule.status})，修正 ${nUpdated} 条 ✓`);
   document.getElementById('ruleWrong').value = '';
   document.getElementById('ruleRight').value = '';
   document.getElementById('ruleNote').value = '';
   document.getElementById('rulePreviewBox').classList.add('hidden');
+  await loadRules();
+}
+
+function renderFuzzyGroupsTable() {
+  const groups = rulesDataCache.fuzzy_groups || [];
+  document.getElementById('fuzzyGroupsCount').textContent = `共 ${groups.length} 组`;
+  const tbody = document.getElementById('fuzzyGroupsTbody');
+  if (!groups.length) {
+    tbody.innerHTML = '<tr><td colspan="3" class="empty">暂无模糊搜索词组。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = groups.map(g => {
+    if (editingFuzzyIndex === g.index) {
+      return `
+        <tr>
+          <td><b>#${g.index + 1}</b></td>
+          <td>
+            <input id="editFuzzyInput-${g.index}" type="text" value="${esc(g.terms.join(', '))}" style="width:100%;padding:6px 8px;border:1px solid var(--primary);border-radius:6px;font-size:13px;" />
+          </td>
+          <td style="white-space:nowrap;">
+            <button class="btn ok sm" onclick="saveFuzzyGroupUi(${g.index})">保存</button>
+            <button class="btn sec sm" onclick="cancelEditFuzzyGroup()">取消</button>
+          </td>
+        </tr>
+      `;
+    }
+    const tags = g.terms.map(t => `<span class="fuzzy-tag">${esc(t)}</span>`).join(' ');
+    return `
+      <tr>
+        <td><b>#${g.index + 1}</b></td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:5px;">${tags}</div></td>
+        <td style="white-space:nowrap;">
+          <button class="btn sec sm" onclick="startEditFuzzyGroup(${g.index})">编辑</button>
+          <button class="btn danger sm" onclick="deleteFuzzyGroupUi(${g.index})">删除</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function startEditFuzzyGroup(idx) {
+  editingFuzzyIndex = idx;
+  renderFuzzyGroupsTable();
+  const inp = document.getElementById(`editFuzzyInput-${idx}`);
+  if (inp) inp.focus();
+}
+
+function cancelEditFuzzyGroup() {
+  editingFuzzyIndex = null;
+  renderFuzzyGroupsTable();
+}
+
+async function addFuzzyGroupUi() {
+  const raw = document.getElementById('newFuzzyInput').value;
+  const terms = splitTermsInput(raw);
+  if (terms.length < 2) { showToast('请至少输入 2 个不同的词条（用逗号或空格分隔）', true); return; }
+  const r = await fetch('/api/v1/admin/rules/fuzzy', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ terms })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '新增词组失败', true); return; }
+  document.getElementById('newFuzzyInput').value = '';
+  showToast('已新增模糊搜索词组并实时生效 ✓');
+  await loadRules();
+}
+
+async function saveFuzzyGroupUi(idx) {
+  const inp = document.getElementById(`editFuzzyInput-${idx}`);
+  const terms = splitTermsInput(inp ? inp.value : '');
+  if (terms.length < 2) { showToast('每组至少保留 2 个不同词条', true); return; }
+  const r = await fetch(`/api/v1/admin/rules/fuzzy/${idx}`, {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ terms })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '更新词组失败', true); return; }
+  editingFuzzyIndex = null;
+  showToast('已更新模糊搜索词组并实时生效 ✓');
+  await loadRules();
+}
+
+async function deleteFuzzyGroupUi(idx) {
+  const grp = (rulesDataCache.fuzzy_groups || []).find(x => x.index === idx);
+  const preview = grp ? grp.terms.join(' / ') : `#${idx + 1}`;
+  if (!window.confirm(`确认删除模糊搜索词组「${preview}」？`)) return;
+  const r = await fetch(`/api/v1/admin/rules/fuzzy/${idx}`, { method: 'DELETE' });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '删除词组失败', true); return; }
+  if (editingFuzzyIndex === idx) editingFuzzyIndex = null;
+  showToast('已删除模糊搜索词组 ✓');
+  await loadRules();
 }
 
 // ===== 4. 校对历史与回滚 =====
@@ -1448,10 +2065,159 @@ async function pollIngestStatus() {
   if (!st.running && ingestTimer) { clearInterval(ingestTimer); ingestTimer = null; }
 }
 
+function onBackfillModeToggle() {
+  const regOnly = document.getElementById('bfRegisterOnly').checked;
+  document.getElementById('startBackfillBtn').textContent = regOnly ? '仅登记待转录' : '开始主动补录';
+}
+
+function jumpToBackfilledVideo() {
+  if (lastBackfillBvid) searchByBvid(lastBackfillBvid);
+}
+
+function parseBackfillPagesInput(raw) {
+  const cleaned = (raw || '').trim();
+  if (!cleaned) return null;
+  const parts = cleaned.split(/[,，\s]+/).filter(Boolean);
+  const nums = [];
+  for (const p of parts) {
+    if (!/^\d+$/.test(p) || parseInt(p, 10) <= 0) {
+      throw new Error(`无效的分 P 序号：${p}（请用逗号分隔正整数，如 1,2）`);
+    }
+    nums.push(parseInt(p, 10));
+  }
+  return nums.length ? Array.from(new Set(nums)) : null;
+}
+
+async function startManualBackfill() {
+  const video = document.getElementById('bfVideo').value.trim();
+  if (!video) { showToast('请先输入 B 站 BV 号或视频链接', true); return; }
+
+  let pages = null;
+  try {
+    pages = parseBackfillPagesInput(document.getElementById('bfPages').value);
+  } catch (err) {
+    showToast(err.message, true);
+    return;
+  }
+
+  const registerOnly = document.getElementById('bfRegisterOnly').checked;
+  const body = {
+    video,
+    up_name: document.getElementById('bfUp').value || null,
+    pages,
+    pub_date: document.getElementById('bfPubDate').value || null,
+    note: document.getElementById('bfNote').value.trim(),
+    register_only: registerOnly,
+    force: document.getElementById('bfForce').checked
+  };
+
+  const btn = document.getElementById('startBackfillBtn');
+  const statusEl = document.getElementById('backfillStatusText');
+  const jumpBtn = document.getElementById('backfillJumpBtn');
+  btn.disabled = true;
+  jumpBtn.classList.add('hidden');
+  statusEl.style.color = 'var(--primary)';
+  statusEl.textContent = registerOnly ? '正在拉取视频元信息并登记...' : '正在启动单视频补录流水线...';
+
+  try {
+    const r = await fetch('/api/v1/admin/videos/backfill', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      btn.disabled = false;
+      statusEl.style.color = 'var(--danger)';
+      statusEl.textContent = `启动失败：${data.detail || r.status}`;
+      showToast(data.detail || '启动主动补录失败', true);
+      return;
+    }
+
+    if (registerOnly) {
+      btn.disabled = false;
+      lastBackfillBvid = data.bvid || '';
+      statusEl.style.color = 'var(--ok)';
+      statusEl.textContent = `登记完成：${data.up_name} ${data.bvid}（投稿日期 ${data.pub_date}，新登记 ${data.parts_registered} 分 P / 跳过 ${data.parts_skipped}）`;
+      document.getElementById('backfillLog').textContent = JSON.stringify(data, null, 2);
+      showToast(`已登记 ${data.bvid} 为待转录（未占用 GPU）✓`);
+      await loadStats();
+      return;
+    }
+
+    lastBackfillBvid = data.bvid || '';
+    showToast(`已启动后台主动补录：${data.bvid}（正在占用 GPU，可下方查看实时日志）`);
+    await pollBackfillStatus();
+    if (backfillTimer) clearInterval(backfillTimer);
+    backfillTimer = setInterval(pollBackfillStatus, 2500);
+  } catch (err) {
+    btn.disabled = false;
+    statusEl.style.color = 'var(--danger)';
+    statusEl.textContent = `请求异常：${err.message || err}`;
+    showToast('请求主动补录接口失败', true);
+  }
+}
+
+async function pollBackfillStatus() {
+  try {
+    const r = await fetch('/api/v1/admin/videos/backfill/status', { cache: 'no-store' });
+    if (!r.ok) return;
+    const st = await r.json();
+    const btn = document.getElementById('startBackfillBtn');
+    const statusEl = document.getElementById('backfillStatusText');
+    const jumpBtn = document.getElementById('backfillJumpBtn');
+    const logBox = document.getElementById('backfillLog');
+
+    btn.disabled = Boolean(st.running);
+    if (st.logs && st.logs.length) {
+      logBox.textContent = st.logs.join('\n');
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    if (st.running) {
+      statusEl.style.color = 'var(--primary)';
+      statusEl.textContent = `补录进行中（${st.bvid || '...'}，正在占用 GPU 执行转录与声纹）`;
+      jumpBtn.classList.add('hidden');
+      if (!backfillTimer) backfillTimer = setInterval(pollBackfillStatus, 2500);
+      return;
+    }
+
+    if (backfillTimer) {
+      clearInterval(backfillTimer);
+      backfillTimer = null;
+    }
+
+    if (st.last_error) {
+      statusEl.style.color = 'var(--danger)';
+      statusEl.textContent = `上次补录失败（${st.bvid || ''}）：${st.last_error}`;
+      jumpBtn.classList.add('hidden');
+    } else if (st.last_result) {
+      const res = st.last_result;
+      lastBackfillBvid = res.bvid || st.bvid || '';
+      const parts = Array.isArray(res.parts) ? res.parts : [];
+      const totalLines = parts.reduce((acc, p) => acc + Number(p.line_count || 0), 0);
+      if (res.status === 'ok') {
+        statusEl.style.color = 'var(--ok)';
+        statusEl.textContent = `补录完成：${res.up_name} ${res.bvid}（投稿日期 ${res.pub_date}，${parts.length} 分 P / ${totalLines.toLocaleString()} 条字幕，${st.last_finished_at || ''}）`;
+        if (lastBackfillBvid) jumpBtn.classList.remove('hidden');
+      } else {
+        statusEl.style.color = 'var(--danger)';
+        statusEl.textContent = `补录结束但有异常（status=${res.status}）：${res.error || '请查看上方日志'}`;
+      }
+      await loadStats();
+    } else {
+      statusEl.style.color = 'var(--muted)';
+      statusEl.textContent = '空闲';
+      jumpBtn.classList.add('hidden');
+    }
+  } catch {}
+}
+
 document.getElementById('qInput').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(1); });
 document.getElementById('bvidFilter').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(1); });
 document.getElementById('rvBvid').addEventListener('keydown', e => { if (e.key === 'Enter') loadReviewQueue(1); });
 document.getElementById('edBvid').addEventListener('keydown', e => { if (e.key === 'Enter') loadEdits(1); });
+document.getElementById('bfVideo').addEventListener('keydown', e => { if (e.key === 'Enter') startManualBackfill(); });
 
 loadStats();
 checkAuth();

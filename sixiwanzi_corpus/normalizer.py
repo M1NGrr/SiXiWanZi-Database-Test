@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+import os
+import tempfile
 
 from .config import PROJECT_ROOT
 from .db import CorpusDB
@@ -17,6 +19,7 @@ from .tokenizer import build_fts_query, tokenize_for_fts, tokenize_list
 
 DEFAULT_RULES_PATH = PROJECT_ROOT / "config" / "correction_rules.json"
 ProgressCallback = Callable[[str], None]
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass(frozen=True)
@@ -38,8 +41,10 @@ class RulesBundle:
     fuzzy_lookup: Dict[str, Tuple[str, ...]]
 
 
-@lru_cache(maxsize=4)
-def load_rules(rules_path: Path = DEFAULT_RULES_PATH) -> RulesBundle:
+@lru_cache(maxsize=8)
+def _load_rules_cached(path_str: str, mtime_ns: int, size: int) -> RulesBundle:
+    del mtime_ns, size
+    rules_path = Path(path_str)
     if not rules_path.exists():
         return RulesBundle(replace_rules=(), fuzzy_groups=(), fuzzy_lookup={})
     raw = json.loads(rules_path.read_text(encoding="utf-8"))
@@ -81,19 +86,27 @@ def load_rules(rules_path: Path = DEFAULT_RULES_PATH) -> RulesBundle:
     )
 
 
-def apply_domain_corrections(
+def load_rules(rules_path: Path = DEFAULT_RULES_PATH) -> RulesBundle:
+    """加载纠错规则并按文件 mtime/size 自动缓存热重载（修改 JSON 无需重启服务）."""
+    p = Path(rules_path)
+    if not p.exists():
+        return RulesBundle(replace_rules=(), fuzzy_groups=(), fuzzy_lookup={})
+    st = p.stat()
+    return _load_rules_cached(str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+
+
+load_rules.cache_clear = _load_rules_cached.cache_clear  # type: ignore[attr-defined]
+
+
+def _apply_compiled_rules(
     text: str,
+    rules: Sequence[CompiledReplaceRule],
     *,
     up_name: Optional[str] = None,
     pub_date: Optional[str] = None,
-    rules_path: Path = DEFAULT_RULES_PATH,
 ) -> str:
-    """对单条字幕正文执行四禧丸子专有名词 Tier 1 & Tier 2 纠错（支持按 UP 主与日期范围约束，幂等安全）."""
-    if not text:
-        return text
-    bundle = load_rules(rules_path)
     out = text
-    for rule in bundle.replace_rules:
+    for rule in rules:
         if rule.up_names is not None:
             if not up_name or up_name not in rule.up_names:
                 continue
@@ -106,6 +119,20 @@ def apply_domain_corrections(
         if rule.regex.search(out):
             out = rule.regex.sub(rule.target, out)
     return out
+
+
+def apply_domain_corrections(
+    text: str,
+    *,
+    up_name: Optional[str] = None,
+    pub_date: Optional[str] = None,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> str:
+    """对单条字幕正文执行四禧丸子专有名词 Tier 1 & Tier 2 纠错（支持按 UP 主与日期范围约束，幂等安全）."""
+    if not text:
+        return text
+    bundle = load_rules(rules_path)
+    return _apply_compiled_rules(text, bundle.replace_rules, up_name=up_name, pub_date=pub_date)
 
 
 _CN_DIGITS = "零一二三四五六七八九"
@@ -328,6 +355,7 @@ def run_corpus_normalization(
     dry_run: bool = False,
     batch_size: int = 500,
     rules_path: Path = DEFAULT_RULES_PATH,
+    only_rule_ids: Optional[Sequence[str]] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> Dict[str, Any]:
     """利用现有 FTS5 倒排索引快速定位并批量修复存量数据库中的专有名词错词.
@@ -335,9 +363,15 @@ def run_corpus_normalization(
     特点：
       - 不全表扫描，只通过 FTS5 精确拉取候选行 ID（570 万行库仅需数秒定位）；
       - 按小批次（默认 500 行/事务）温和提交并让出锁，可与正在运行的 GPU 补录安全并发；
-      - 幂等：支持反复执行（如补录结束后再跑一次，仅处理新增未修正行）。
+      - 幂等：支持反复执行（如补录结束后再跑一次，仅处理新增未修正行）；
+      - 支持传入 only_rule_ids 仅针对单条/指定几条规则做极速局部清洗。
     """
     bundle = load_rules(rules_path)
+    if only_rule_ids is not None:
+        id_set = {str(x).strip() for x in only_rule_ids if str(x).strip()}
+        active_rules = tuple(r for r in bundle.replace_rules if r.rule_id in id_set)
+    else:
+        active_rules = bundle.replace_rules
     t0 = time.perf_counter()
 
     def emit(msg: str) -> None:
@@ -349,7 +383,7 @@ def run_corpus_normalization(
     probe_stats: Dict[str, int] = {}
 
     with db.session() as conn:
-        for rule in bundle.replace_rules:
+        for rule in active_rules:
             rule_hits: Set[int] = set()
             for probe in rule.fts_probes:
                 fts_q = build_fts_query(probe)
@@ -418,8 +452,8 @@ def run_corpus_normalization(
                 up_name = str(r["up_name"])
                 pub_date = str(r["pub_date"] or "")
                 old_text = str(r["content"])
-                new_text = apply_domain_corrections(
-                    old_text, up_name=up_name, pub_date=pub_date, rules_path=rules_path
+                new_text = _apply_compiled_rules(
+                    old_text, active_rules, up_name=up_name, pub_date=pub_date
                 )
                 if new_text == old_text:
                     unchanged_count += 1
@@ -602,7 +636,456 @@ def append_literal_replace_rule(
             }
         )
 
-    rules_path.parent.mkdir(parents=True, exist_ok=True)
-    rules_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    load_rules.cache_clear()
+    _save_raw_rules(raw, rules_path)
     return {"status": "added" if not merged else "merged", "rule_id": manual_id, "wrong_term": wrong, "right_term": right}
+
+
+def _load_raw_rules(rules_path: Path = DEFAULT_RULES_PATH) -> Dict[str, Any]:
+    p = Path(rules_path)
+    if p.exists():
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw.setdefault("version", "1.3")
+            raw.setdefault("description", "")
+            raw.setdefault("replace_rules", [])
+            raw.setdefault("fuzzy_groups", [])
+            return raw
+    return {
+        "version": "1.3",
+        "description": "四禧丸子专有名词与直播高频词纠错规则",
+        "replace_rules": [],
+        "fuzzy_groups": [],
+    }
+
+
+def _save_raw_rules(raw: Dict[str, Any], rules_path: Path = DEFAULT_RULES_PATH) -> None:
+    p = Path(rules_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".rules_", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(content)
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    load_rules.cache_clear()
+
+
+def _normalize_replace_rule_dict(
+    *,
+    rule_id: str,
+    target: str,
+    pattern: str,
+    fts_probes: Sequence[str],
+    tier: int = 1,
+    up_names: Optional[Sequence[str]] = None,
+    min_pub_date: Optional[str] = None,
+    max_pub_date: Optional[str] = None,
+    ignore_case: bool = False,
+    note: str = "",
+) -> Tuple[Dict[str, Any], CompiledReplaceRule]:
+    clean_id = (rule_id or "").strip()
+    if not clean_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", clean_id):
+        raise ValueError("规则 ID 仅支持 1~64 位字母、数字、下划线、点或连字符")
+
+    clean_target = (target or "").strip()
+    if not clean_target:
+        raise ValueError("规范目标词（target）不能为空")
+
+    clean_pattern = (pattern or "").strip()
+    if not clean_pattern:
+        raise ValueError("匹配正则（pattern）不能为空")
+
+    tier_int = int(tier)
+    if tier_int not in (1, 2):
+        raise ValueError("规则层级（tier）仅支持 1 或 2")
+
+    flags = re.IGNORECASE if ignore_case else 0
+    try:
+        compiled_re = re.compile(clean_pattern, flags)
+    except re.error as exc:
+        raise ValueError(f"正则表达式语法错误: {exc}") from exc
+
+    if compiled_re.search("") is not None:
+        raise ValueError("匹配正则不能匹配空字符串（防止全库误替换）")
+
+    clean_probes: List[str] = []
+    seen_probes: Set[str] = set()
+    for p in fts_probes or []:
+        ps = str(p).strip()
+        if not ps or ps in seen_probes:
+            continue
+        if not build_fts_query(ps):
+            raise ValueError(f"探针词 {ps!r} 不包含可索引的有效字符")
+        seen_probes.add(ps)
+        clean_probes.append(ps)
+    if not clean_probes:
+        raise ValueError("至少需要 1 个有效的 FTS5 探针词（fts_probes）")
+
+    clean_ups: List[str] = []
+    if up_names:
+        seen_ups: Set[str] = set()
+        for u in up_names:
+            us = str(u).strip()
+            if us and us not in seen_ups:
+                seen_ups.add(us)
+                clean_ups.append(us)
+
+    min_d = (min_pub_date or "").strip() or None
+    max_d = (max_pub_date or "").strip() or None
+    if min_d and not _ISO_DATE_RE.match(min_d):
+        raise ValueError("起始日期格式必须为 YYYY-MM-DD")
+    if max_d and not _ISO_DATE_RE.match(max_d):
+        raise ValueError("截止日期格式必须为 YYYY-MM-DD")
+    if min_d and max_d and min_d > max_d:
+        raise ValueError("起始日期不能晚于截止日期")
+
+    rule_obj: Dict[str, Any] = {
+        "id": clean_id,
+        "tier": tier_int,
+        "target": clean_target,
+        "pattern": clean_pattern,
+        "fts_probes": clean_probes,
+    }
+    if clean_ups:
+        rule_obj["up_names"] = clean_ups
+    if min_d:
+        rule_obj["min_pub_date"] = min_d
+    if max_d:
+        rule_obj["max_pub_date"] = max_d
+    if ignore_case:
+        rule_obj["ignore_case"] = True
+    clean_note = (note or "").strip()
+    if clean_note:
+        rule_obj["note"] = clean_note
+
+    compiled = CompiledReplaceRule(
+        rule_id=clean_id,
+        tier=tier_int,
+        target=clean_target,
+        regex=compiled_re,
+        fts_probes=tuple(clean_probes),
+        up_names=frozenset(clean_ups) if clean_ups else None,
+        min_pub_date=min_d,
+        max_pub_date=max_d,
+    )
+    return rule_obj, compiled
+
+
+def get_correction_rules(rules_path: Path = DEFAULT_RULES_PATH) -> Dict[str, Any]:
+    """返回完整错词表结构（replace_rules + fuzzy_groups），供后台管理面板展示与编辑."""
+    raw = _load_raw_rules(rules_path)
+    replace_rules: List[Dict[str, Any]] = []
+    for item in raw.get("replace_rules", []):
+        if not isinstance(item, dict):
+            continue
+        replace_rules.append(
+            {
+                "id": str(item.get("id", "")),
+                "tier": int(item.get("tier", 1)),
+                "target": str(item.get("target", "")),
+                "pattern": str(item.get("pattern", "")),
+                "fts_probes": [str(x) for x in (item.get("fts_probes") or []) if str(x).strip()],
+                "up_names": [str(x) for x in (item.get("up_names") or []) if str(x).strip()],
+                "min_pub_date": str(item.get("min_pub_date") or ""),
+                "max_pub_date": str(item.get("max_pub_date") or ""),
+                "ignore_case": bool(item.get("ignore_case", False)),
+                "note": str(item.get("note") or ""),
+            }
+        )
+
+    fuzzy_groups: List[Dict[str, Any]] = []
+    for idx, grp in enumerate(raw.get("fuzzy_groups", [])):
+        if not isinstance(grp, list):
+            continue
+        terms = [str(x).strip() for x in grp if str(x).strip()]
+        if terms:
+            fuzzy_groups.append({"index": idx, "terms": terms})
+
+    return {
+        "version": str(raw.get("version") or "1.3"),
+        "description": str(raw.get("description") or ""),
+        "replace_rules_count": len(replace_rules),
+        "fuzzy_groups_count": len(fuzzy_groups),
+        "replace_rules": replace_rules,
+        "fuzzy_groups": fuzzy_groups,
+    }
+
+
+def preview_replace_rule(
+    db: CorpusDB,
+    *,
+    target: str,
+    pattern: str,
+    fts_probes: Sequence[str],
+    tier: int = 1,
+    up_names: Optional[Sequence[str]] = None,
+    min_pub_date: Optional[str] = None,
+    max_pub_date: Optional[str] = None,
+    ignore_case: bool = False,
+    sample_limit: int = 15,
+) -> Dict[str, Any]:
+    """按完整规则定义（支持正则/边界/成员/日期约束）预览在当前语料库中的命中与替换样例."""
+    rule_obj, compiled = _normalize_replace_rule_dict(
+        rule_id="preview_tmp",
+        target=target,
+        pattern=pattern,
+        fts_probes=fts_probes,
+        tier=tier,
+        up_names=up_names,
+        min_pub_date=min_pub_date,
+        max_pub_date=max_pub_date,
+        ignore_case=ignore_case,
+    )
+
+    candidate_ids: Set[int] = set()
+    with db.session() as conn:
+        for probe in compiled.fts_probes:
+            fts_q = build_fts_query(probe)
+            if not fts_q:
+                continue
+            clauses = ["subtitles_fts MATCH ?"]
+            qparams: List[Any] = [fts_q]
+            if compiled.up_names:
+                ups = list(compiled.up_names)
+                ph = ",".join("?" for _ in ups)
+                clauses.append(f"s.up_name IN ({ph})")
+                qparams.extend(ups)
+            if compiled.min_pub_date:
+                clauses.append("s.pub_date >= ?")
+                qparams.append(compiled.min_pub_date)
+            if compiled.max_pub_date:
+                clauses.append("s.pub_date <= ?")
+                qparams.append(compiled.max_pub_date)
+            if len(clauses) > 1:
+                rows = conn.execute(
+                    f"""
+                    SELECT s.id
+                      FROM subtitles_fts f
+                      CROSS JOIN subtitles s ON s.id = f.rowid
+                     WHERE {' AND '.join(clauses)}
+                    """,
+                    qparams,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT rowid FROM subtitles_fts WHERE subtitles_fts MATCH ?",
+                    (fts_q,),
+                ).fetchall()
+            for r in rows:
+                candidate_ids.add(int(r[0]))
+
+    sorted_ids = sorted(candidate_ids)
+    matched_unlocked = 0
+    locked_skipped = 0
+    unchanged_protected = 0
+    samples: List[Dict[str, Any]] = []
+
+    for offset in range(0, len(sorted_ids), 500):
+        chunk = sorted_ids[offset : offset + 500]
+        ph = ",".join("?" for _ in chunk)
+        with db.session() as conn:
+            rows = conn.execute(
+                f"SELECT id, up_name, bvid, page, pub_date, content, content_locked FROM subtitles WHERE id IN ({ph})",
+                chunk,
+            ).fetchall()
+        for r in rows:
+            old_text = str(r["content"])
+            new_text = _apply_compiled_rules(
+                old_text,
+                (compiled,),
+                up_name=str(r["up_name"]),
+                pub_date=str(r["pub_date"] or ""),
+            )
+            if new_text == old_text:
+                unchanged_protected += 1
+                continue
+            if int(r["content_locked"] or 0) == 1:
+                locked_skipped += 1
+                continue
+            matched_unlocked += 1
+            if len(samples) < sample_limit:
+                samples.append(
+                    {
+                        "id": int(r["id"]),
+                        "up": str(r["up_name"]),
+                        "bvid": str(r["bvid"]),
+                        "page": int(r["page"]),
+                        "pub_date": str(r["pub_date"] or ""),
+                        "old": old_text,
+                        "new": new_text,
+                    }
+                )
+
+    return {
+        "rule": rule_obj,
+        "candidate_count": len(sorted_ids),
+        "matched_count": matched_unlocked,
+        "locked_skipped": locked_skipped,
+        "unchanged_protected": unchanged_protected,
+        "samples": samples,
+    }
+
+
+def upsert_replace_rule(
+    *,
+    target: str,
+    pattern: str,
+    fts_probes: Sequence[str],
+    rule_id: Optional[str] = None,
+    existing_rule_id: Optional[str] = None,
+    tier: int = 1,
+    up_names: Optional[Sequence[str]] = None,
+    min_pub_date: Optional[str] = None,
+    max_pub_date: Optional[str] = None,
+    ignore_case: bool = False,
+    note: str = "",
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    """新建或原地编辑一条自动替换规则并持久化到 config/correction_rules.json."""
+    raw = _load_raw_rules(rules_path)
+    rules: List[Dict[str, Any]] = list(raw.get("replace_rules") or [])
+    existing_ids = {str(r.get("id")) for r in rules if isinstance(r, dict)}
+
+    if existing_rule_id is not None:
+        target_idx = next(
+            (i for i, r in enumerate(rules) if isinstance(r, dict) and str(r.get("id")) == existing_rule_id),
+            None,
+        )
+        if target_idx is None:
+            raise KeyError(f"未找到规则: id={existing_rule_id}")
+        final_id = (rule_id or existing_rule_id).strip()
+        if final_id != existing_rule_id and final_id in existing_ids:
+            raise ValueError(f"规则 ID 已存在: {final_id}")
+        rule_obj, _ = _normalize_replace_rule_dict(
+            rule_id=final_id,
+            target=target,
+            pattern=pattern,
+            fts_probes=fts_probes,
+            tier=tier,
+            up_names=up_names,
+            min_pub_date=min_pub_date,
+            max_pub_date=max_pub_date,
+            ignore_case=ignore_case,
+            note=note,
+        )
+        rules[target_idx] = rule_obj
+        raw["replace_rules"] = rules
+        _save_raw_rules(raw, rules_path)
+        return {"status": "updated", "rule": rule_obj}
+
+    if rule_id and rule_id.strip():
+        final_id = rule_id.strip()
+        if final_id in existing_ids:
+            raise ValueError(f"规则 ID 已存在: {final_id}")
+    else:
+        base_id = f"manual_{abs(hash((target or '').strip())) % 1000000}"
+        final_id = base_id
+        idx = 1
+        while final_id in existing_ids:
+            final_id = f"{base_id}_{idx}"
+            idx += 1
+
+    rule_obj, _ = _normalize_replace_rule_dict(
+        rule_id=final_id,
+        target=target,
+        pattern=pattern,
+        fts_probes=fts_probes,
+        tier=tier,
+        up_names=up_names,
+        min_pub_date=min_pub_date,
+        max_pub_date=max_pub_date,
+        ignore_case=ignore_case,
+        note=note,
+    )
+    rules.append(rule_obj)
+    raw["replace_rules"] = rules
+    _save_raw_rules(raw, rules_path)
+    return {"status": "added", "rule": rule_obj}
+
+
+def delete_replace_rule(
+    rule_id: str,
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    """按 ID 删除一条自动替换规则（仅影响后续清洗，不自动回滚历史已替换字幕）."""
+    raw = _load_raw_rules(rules_path)
+    rules: List[Dict[str, Any]] = list(raw.get("replace_rules") or [])
+    target_idx = next(
+        (i for i, r in enumerate(rules) if isinstance(r, dict) and str(r.get("id")) == rule_id),
+        None,
+    )
+    if target_idx is None:
+        raise KeyError(f"未找到规则: id={rule_id}")
+    removed = rules.pop(target_idx)
+    raw["replace_rules"] = rules
+    _save_raw_rules(raw, rules_path)
+    return {"status": "deleted", "rule_id": rule_id, "removed": removed}
+
+
+def _clean_fuzzy_terms(terms: Sequence[str]) -> List[str]:
+    cleaned: List[str] = []
+    seen: Set[str] = set()
+    for t in terms or []:
+        s = str(t).strip()
+        if not s:
+            continue
+        if s in seen:
+            continue
+        seen.add(s)
+        cleaned.append(s)
+    if len(cleaned) < 2:
+        raise ValueError("每组同音/别称模糊搜索词组至少需要 2 个不同的词条")
+    return cleaned
+
+
+def add_fuzzy_group(
+    terms: Sequence[str],
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    cleaned = _clean_fuzzy_terms(terms)
+    raw = _load_raw_rules(rules_path)
+    groups: List[List[str]] = list(raw.get("fuzzy_groups") or [])
+    groups.append(cleaned)
+    raw["fuzzy_groups"] = groups
+    _save_raw_rules(raw, rules_path)
+    return {"status": "added", "index": len(groups) - 1, "terms": cleaned}
+
+
+def update_fuzzy_group(
+    group_index: int,
+    terms: Sequence[str],
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    cleaned = _clean_fuzzy_terms(terms)
+    raw = _load_raw_rules(rules_path)
+    groups: List[List[str]] = list(raw.get("fuzzy_groups") or [])
+    if group_index < 0 or group_index >= len(groups):
+        raise KeyError(f"未找到模糊词组: index={group_index}")
+    groups[group_index] = cleaned
+    raw["fuzzy_groups"] = groups
+    _save_raw_rules(raw, rules_path)
+    return {"status": "updated", "index": group_index, "terms": cleaned}
+
+
+def delete_fuzzy_group(
+    group_index: int,
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> Dict[str, Any]:
+    raw = _load_raw_rules(rules_path)
+    groups: List[List[str]] = list(raw.get("fuzzy_groups") or [])
+    if group_index < 0 or group_index >= len(groups):
+        raise KeyError(f"未找到模糊词组: index={group_index}")
+    removed = groups.pop(group_index)
+    raw["fuzzy_groups"] = groups
+    _save_raw_rules(raw, rules_path)
+    return {"status": "deleted", "index": group_index, "removed": removed}

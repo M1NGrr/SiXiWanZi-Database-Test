@@ -1540,3 +1540,176 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
     assert svc_main.search(SearchQuery(q="主库原有稳定字幕"))["pagination"]["total"] == 1
     assert svc_main.search(SearchQuery(q="绝不应该覆盖主库原有字幕"))["pagination"]["total"] == 0
     assert svc_main.search(SearchQuery(q="合并续跑完成"))["pagination"]["total"] == 2
+
+
+def test_admin_correction_rules_crud_preview_and_hot_reload(tmp_path: Path) -> None:
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+
+    db_file = tmp_path / "rules_admin.db"
+    db = CorpusDB(db_file)
+    db.init_db()
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1RULE000001",
+            page=1,
+            up_name="沐霂",
+            pub_date="2026-12-01",
+            subtitle_status="ok",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RULE000001",
+                page=1,
+                pub_date="2026-12-01",
+                start_sec=1.0,
+                end_sec=3.0,
+                content="欢迎木宝和老木宝来直播间",
+            ),
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RULE000001",
+                page=1,
+                pub_date="2026-12-01",
+                start_sec=4.0,
+                end_sec=6.0,
+                content="木宝这条被人工锁定不改",
+                content_locked=1,
+            ),
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RULE000001",
+                page=1,
+                pub_date="2026-12-01",
+                start_sec=7.0,
+                end_sec=9.0,
+                content="今天吃脆脆鲨真开心",
+            ),
+        ],
+    )
+    with db.session() as conn:
+        conn.execute(
+            "UPDATE subtitles SET content_locked = 1 WHERE bvid = 'BV1RULE000001' AND start_sec = 4.0"
+        )
+
+    rules_file = tmp_path / "correction_rules.json"
+    rules_file.write_text(
+        json.dumps(
+            {
+                "version": "1.3",
+                "description": "测试错词表",
+                "replace_rules": [
+                    {
+                        "id": "seed_mubao_t1",
+                        "tier": 1,
+                        "target": "沐宝",
+                        "pattern": "木宝",
+                        "fts_probes": ["木宝"],
+                        "note": "初始测试规则",
+                    }
+                ],
+                "fuzzy_groups": [["四禧丸子", "四喜丸子"]],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. 公网只读模式严格屏蔽全部错词表管理接口
+    pub_client = TestClient(create_app(db_path=db_file, enable_admin=False, rules_path=rules_file))
+    assert pub_client.get("/api/v1/admin/rules").status_code == 404
+    assert pub_client.delete("/api/v1/admin/rules/replace/seed_mubao_t1").status_code == 404
+    assert pub_client.post("/api/v1/admin/rules/fuzzy", json={"terms": ["甲", "乙"]}).status_code == 404
+
+    # 2. 本地管理模式：查看现有规则
+    client = TestClient(create_app(db_path=db_file, enable_admin=True, rules_path=rules_file))
+    r_list = client.get("/api/v1/admin/rules")
+    assert r_list.status_code == 200
+    body = r_list.json()
+    assert body["replace_rules_count"] == 1
+    assert body["fuzzy_groups_count"] == 1
+    assert body["replace_rules"][0]["id"] == "seed_mubao_t1"
+
+    # 3. 拦截危险空匹配正则与非法正则
+    bad_empty = client.post(
+        "/api/v1/admin/rules/replace/preview",
+        json={"target": "沐宝", "pattern": ".*", "fts_probes": ["木宝"]},
+    )
+    assert bad_empty.status_code == 400
+    bad_syntax = client.post(
+        "/api/v1/admin/rules/replace",
+        json={"target": "沐宝", "pattern": "(未闭合", "fts_probes": ["木宝"]},
+    )
+    assert bad_syntax.status_code == 400
+
+    # 4. 预览 Tier 2 边界保护正则（排除 老木宝，同时跳过人工锁定行）
+    r_prev = client.post(
+        "/api/v1/admin/rules/replace/preview",
+        json={
+            "tier": 2,
+            "target": "沐宝",
+            "pattern": "(?<!老)木宝",
+            "fts_probes": ["木宝"],
+        },
+    )
+    assert r_prev.status_code == 200
+    prev_data = r_prev.json()
+    assert prev_data["matched_count"] == 1
+    assert prev_data["locked_skipped"] == 1
+    assert prev_data["samples"][0]["new"] == "欢迎沐宝和老木宝来直播间"
+
+    # 5. 编辑已有规则为 Tier 2 并仅对该规则立即洗库
+    r_edit = client.put(
+        "/api/v1/admin/rules/replace/seed_mubao_t1",
+        json={
+            "tier": 2,
+            "target": "沐宝",
+            "pattern": "(?<!老)木宝",
+            "fts_probes": ["木宝"],
+            "note": "保护 老木宝",
+            "apply_corpus": True,
+        },
+    )
+    assert r_edit.status_code == 200
+    assert r_edit.json()["status"] == "updated"
+    assert r_edit.json()["normalization"]["updated"] == 1
+    assert apply_domain_corrections("欢迎木宝和老木宝", rules_path=rules_file) == "欢迎沐宝和老木宝"
+
+    # 6. 新建第二条规则 -> 删除初始规则 -> 校验落盘与热重载
+    r_add = client.post(
+        "/api/v1/admin/rules/replace",
+        json={
+            "id": "snack_shark_t1",
+            "tier": 1,
+            "target": "脆脆虾",
+            "pattern": "脆脆鲨",
+            "fts_probes": ["脆脆鲨"],
+            "apply_corpus": True,
+        },
+    )
+    assert r_add.status_code == 200
+    assert r_add.json()["normalization"]["updated"] == 1
+
+    r_del = client.delete("/api/v1/admin/rules/replace/seed_mubao_t1")
+    assert r_del.status_code == 200
+    assert r_del.json()["status"] == "deleted"
+    assert apply_domain_corrections("欢迎木宝", rules_path=rules_file) == "欢迎木宝"
+    assert apply_domain_corrections("脆脆鲨", rules_path=rules_file) == "脆脆虾"
+
+    # 7. Tier 3 模糊搜索词组 新增 / 编辑 / 删除 + mtime 自动热重载
+    r_fadd = client.post("/api/v1/admin/rules/fuzzy", json={"terms": ["沐宝", "木宝"]})
+    assert r_fadd.status_code == 200
+    idx = r_fadd.json()["index"]
+    expr1, _ = build_fuzzy_fts_query("沐宝", fuzzy=True, rules_path=rules_file)
+    assert '"木 宝"' in expr1
+
+    r_fupd = client.put(f"/api/v1/admin/rules/fuzzy/{idx}", json={"terms": ["沐宝", "木宝", "慕宝"]})
+    assert r_fupd.status_code == 200
+    expr2, _ = build_fuzzy_fts_query("沐宝", fuzzy=True, rules_path=rules_file)
+    assert '"慕 宝"' in expr2
+
+    r_fdel = client.delete(f"/api/v1/admin/rules/fuzzy/{idx}")
+    assert r_fdel.status_code == 200
+    expr3, _ = build_fuzzy_fts_query("沐宝", fuzzy=True, rules_path=rules_file)
+    assert '"木 宝"' not in expr3
