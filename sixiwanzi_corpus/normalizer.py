@@ -278,7 +278,7 @@ def build_fuzzy_fts_query(
     for part in raw_query.strip().split():
         variants = bundle.fuzzy_lookup.get(part.lower())
         if not variants:
-            # 也尝试匹配去标点/小写后的形式（如 A-SOUL / a-soul）
+            # 也尝试匹配去标点/小写后的形式（如 MUMU / mumu）
             norm_key = "".join(tokenize_list(part))
             variants = bundle.fuzzy_lookup.get(norm_key)
 

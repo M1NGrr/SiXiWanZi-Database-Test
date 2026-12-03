@@ -654,31 +654,6 @@ body {
   color: var(--ink-muted);
 }
 
-.hot-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.hot-tag {
-  min-height: 34px;
-  padding: 5px 13px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--ink-secondary);
-  font-family: inherit;
-  font-size: 13px;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-
-.hot-tag:hover {
-  border-color: var(--accent);
-  background: var(--accent-bg);
-  color: var(--accent-ink);
-}
-
 .member-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

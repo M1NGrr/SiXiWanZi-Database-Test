@@ -357,21 +357,6 @@
         window.scrollTo({ top: 0, behavior: "smooth" });
       });
     });
-
-    const hotTagsEl = $("hotTags");
-    if (hotTagsEl) {
-      const hotList = CFG.HOT_KEYWORDS || [];
-      hotTagsEl.innerHTML = hotList.map((kw) => (
-        `<button type="button" class="hot-tag" data-kw="${esc(kw)}">${esc(kw)}</button>`
-      )).join("");
-      hotTagsEl.querySelectorAll(".hot-tag").forEach((tag) => {
-        tag.addEventListener("click", () => {
-          $("qInput").value = tag.dataset.kw || "";
-          syncClearBtn();
-          runSearch(1, false);
-        });
-      });
-    }
   }
 
   function buildPageNumbers(current, total) {

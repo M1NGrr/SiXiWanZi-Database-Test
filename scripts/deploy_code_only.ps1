@@ -18,7 +18,7 @@ if (Test-Path $ConfFile) {
     }
 }
 if (-not $Conf["CLOUD_HOST"]) {
-    throw "未找到 .cloud_sync.env 中的 CLOUD_HOST 配置，请先运行一次 一键更新并同步上云.bat。"
+    throw "未找到 .cloud_sync.env 中的 CLOUD_HOST 配置，请先运行一次 scripts\sync_to_cloud.ps1 完成首次配置。"
 }
 
 $CloudHost   = $Conf["CLOUD_HOST"]

@@ -1,13 +1,13 @@
 -- ============================================================================
--- 枝江直播回放 AI 字幕语料库 - SQLite Schema (v1)
+-- 四禧丸子直播回放 AI 字幕语料库 - SQLite Schema (v1)
 -- 设计原则：
 --   1. 本地 SQLite 开箱即用，支持几百 MB ~ 数 GB 级语料与毫秒级中文检索；
 --   2. 字段命名清晰、规范化，便于后续平滑迁移至 PostgreSQL / ClickHouse / Meilisearch；
---   3. videos（场次/分P元数据 + 抓取状态 + 场景打标审计）与 subtitles（核心字幕语料）双表协同，
+--   3. videos（场次/分P元数据 + 转录与声纹状态）与 subtitles（核心字幕语料）双表协同，
 --      并保证 subtitles 直接携带全部核心检索字段，查询与导出无需复杂联表。
 -- ============================================================================
 
--- 1. 视频分 P 元数据与抓取/场景打标状态表
+-- 1. 视频分 P 元数据与转录/声纹状态表
 CREATE TABLE IF NOT EXISTS videos (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     bvid              TEXT    NOT NULL,
@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS videos (
     pub_date          TEXT    NOT NULL,                  -- ISO 日期 YYYY-MM-DD
     pub_ts            INTEGER NOT NULL DEFAULT 0,        -- 原始发布时间戳（秒）
     duration_sec      INTEGER NOT NULL DEFAULT 0,        -- 分 P 时长（秒）
-    subtitle_lan      TEXT    NOT NULL DEFAULT '',       -- 抓取到的字幕轨，如 ai-zh / zh-CN / local-srt
-    subtitle_status   TEXT    NOT NULL DEFAULT 'pending',-- pending | ok | no_subtitle | failed
+    subtitle_lan      TEXT    NOT NULL DEFAULT '',       -- 转录来源标记，如 asr-qwen3-1.7b / local-srt
+    subtitle_status   TEXT    NOT NULL DEFAULT 'pending',-- pending | ok | no_subtitle | asr_empty | failed
     line_count        INTEGER NOT NULL DEFAULT 0,        -- 已入库字幕条数
     scene_type        TEXT    NOT NULL DEFAULT 'unknown',-- unknown | solo | duo | group | collab | special
     scene_confidence  REAL    NOT NULL DEFAULT 0.0,      -- 初筛置信度 0.0 ~ 1.0
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS subtitles (
     content_fts       TEXT    NOT NULL DEFAULT '',       -- 中英混排字符级分词文本（供 FTS5 索引）
     scene_type        TEXT    NOT NULL DEFAULT 'unknown',
     is_visible        INTEGER NOT NULL DEFAULT 1,
-    source            TEXT    NOT NULL DEFAULT 'bilibili_ai', -- bilibili_ai | bilibili_cc | local_import | whisper
+    source            TEXT    NOT NULL DEFAULT 'qwen3_asr',   -- qwen3_asr | local_import | demo_seed
     speaker_label     TEXT    NOT NULL DEFAULT 'unknown',     -- unknown | host | mixed | external
     speaker_name      TEXT    NOT NULL DEFAULT '',            -- 匹配到的成员简称（沐霂/又一/恬豆/梨安），无关音轨或未打分为空
     speaker_sim       REAL,                                   -- CAM++ 最佳声纹相似度（未打分为 NULL）

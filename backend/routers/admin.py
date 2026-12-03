@@ -1,4 +1,4 @@
-"""本地私有运维管理 API（登录态配置、合集抓取任务、场景修正、数据库优化）.
+"""本地私有运维管理 API（登录态配置、合集抓取、单视频主动补录、人工校对与数据库优化）.
 
 重要：仅在本地管理模式（ZJ_ENABLE_ADMIN=1）下挂载，云端对外服务默认完全关闭此路由。
 """
@@ -17,7 +17,6 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from sixiwanzi_corpus.bilibili_client import BilibiliClient
-from sixiwanzi_corpus.clip_planner import plan_clip_job
 from sixiwanzi_corpus.config import load_config, save_cookie_to_env
 from sixiwanzi_corpus.db import CorpusDB
 from sixiwanzi_corpus.ingest import ingest_bvids, ingest_from_up
@@ -72,15 +71,6 @@ class ManualBackfillRequest(BaseModel):
     skip_normalize: bool = Field(default=False, description="跳过专有名词纠错")
     skip_optimize: bool = Field(default=False, description="跳过 FTS5 索引优化")
     force: bool = Field(default=False, description="是否强制重录已有分 P")
-
-
-class ClipPlanRequest(BaseModel):
-    subtitle_ids: List[int] = Field(default_factory=list)
-    custom_segments: List[Dict[str, Any]] = Field(default_factory=list)
-    pad_before_sec: float = Field(default=1.5, ge=0.0, le=30.0)
-    pad_after_sec: float = Field(default=1.5, ge=0.0, le=30.0)
-    merge_gap_sec: float = Field(default=3.0, ge=0.0, le=60.0)
-    output_name: str = Field(default="sixiwanzi_compilation.mp4")
 
 
 class SubtitleEditRequest(BaseModel):
@@ -399,20 +389,6 @@ def build_admin_router(db: CorpusDB) -> APIRouter:
     @router.post("/db/optimize", summary="大批量抓取后优化 FTS5 索引与回收 WAL")
     def optimize_db() -> Dict[str, Any]:
         return db.optimize_db()
-
-    @router.post("/clips/plan", summary="预留：二阶段 FFmpeg 切片清单规划")
-    def create_clip_plan(body: ClipPlanRequest) -> Dict[str, Any]:
-        if not body.subtitle_ids and not body.custom_segments:
-            raise HTTPException(status_code=400, detail="请至少提供 subtitle_ids 或 custom_segments")
-        return plan_clip_job(
-            db,
-            subtitle_ids=body.subtitle_ids,
-            custom_segments=body.custom_segments,
-            pad_before_sec=body.pad_before_sec,
-            pad_after_sec=body.pad_after_sec,
-            merge_gap_sec=body.merge_gap_sec,
-            output_name=body.output_name,
-        )
 
     @router.patch("/subtitles/{subtitle_id}", summary="人工校对单条字幕正文与/或声音来源")
     def patch_subtitle(subtitle_id: int, body: SubtitleEditRequest) -> Dict[str, Any]:

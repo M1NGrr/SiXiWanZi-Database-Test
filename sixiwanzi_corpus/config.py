@@ -1,4 +1,4 @@
-"""项目配置加载：环境变量、数据库路径与 6 位成员元数据（含直播回放合集 ID）."""
+"""项目配置加载：环境变量、数据库路径与 4 位成员元数据（含直播回放合集 ID）."""
 
 from __future__ import annotations
 
@@ -47,7 +47,7 @@ class AppConfig:
     members_by_uid: Dict[int, MemberConfig]
 
     def resolve_up_name(self, uid: Optional[int] = None, raw_name: str = "") -> str:
-        """将 B 站 UID 或原始昵称归一化为标准简称（如 嘉然今天吃什么 -> 嘉然）."""
+        """将 B 站 UID 或原始昵称归一化为标准简称（如 沐霂是MUMU呀 -> 沐霂）."""
         if uid is not None and uid in self.members_by_uid:
             return self.members_by_uid[uid].up_name
         cleaned = (raw_name or "").strip()

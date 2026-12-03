@@ -21,8 +21,6 @@ class SearchQuery:
     speaker_source: Optional[str] = None  # all | host | host_verified | external
     fuzzy: bool = True
     context_lines: int = 0
-    clip_pad_before: float = 1.5
-    clip_pad_after: float = 1.5
     sort: str = "date_desc"  # date_desc | date_asc | relevance
     limit: int = 20
     offset: int = 0
@@ -178,11 +176,6 @@ class SearchService:
             for r in rows:
                 start_sec = float(r["start_sec"])
                 end_sec = float(r["end_sec"])
-                vid_dur = int(r["video_duration_sec"] or 0)
-                clip_start = round(max(0.0, start_sec - req.clip_pad_before), 2)
-                clip_end = round(end_sec + req.clip_pad_after, 2)
-                if vid_dur > 0:
-                    clip_end = min(float(vid_dur), clip_end)
 
                 item: Dict[str, Any] = {
                     "id": int(r["id"]),
@@ -207,10 +200,6 @@ class SearchService:
                     "video_url": build_bilibili_video_url(r["bvid"], int(r["page"])),
                     "jump_url": build_bilibili_jump_url(r["bvid"], int(r["page"]), start_sec),
                     "jump_sec": max(0, int(start_sec)),
-                    "clip_hint": {
-                        "clip_start_sec": clip_start,
-                        "clip_end_sec": clip_end,
-                    },
                 }
 
                 if ctx_n > 0:

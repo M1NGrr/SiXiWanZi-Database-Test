@@ -1,4 +1,4 @@
-"""统一命令行入口：建库、B站登录校验、合集抓取入库、场景初筛、搜索查询与本地检索软件."""
+"""统一命令行入口：建库、B站登录校验、回放登记、单视频补录、声纹打分、词表纠错与检索."""
 
 from __future__ import annotations
 
@@ -12,9 +12,8 @@ from typing import List, Optional
 import qrcode
 import uvicorn
 
-from .api import create_app
+from backend.app import create_app
 from .bilibili_client import BilibiliClient
-from .clip_planner import plan_clip_job
 from .config import load_config, save_cookie_to_env
 from .db import CorpusDB
 from .ingest import ingest_bvids, ingest_from_up, ingest_local_file, seed_demo_data
@@ -296,16 +295,6 @@ def cmd_search(args: argparse.Namespace) -> int:
             offset=args.offset,
         )
     )
-    if args.export_clips:
-        ids = [it["id"] for it in res["items"]]
-        manifest = plan_clip_job(db, subtitle_ids=ids)
-        out_path = Path(args.export_clips)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        print(f"[OK] 已导出 {manifest['segment_count']} 段切片任务清单至: {out_path}")
-
     if args.json:
         _print_json(res)
     else:
@@ -555,7 +544,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--limit", type=int, default=20, help="每页返回条数")
     p_search.add_argument("--offset", type=int, default=0, help="分页偏移量")
     p_search.add_argument("--json", action="store_true", help="以 JSON 格式输出")
-    p_search.add_argument("--export-clips", default=None, help="预留：导出 FFmpeg 切片清单 JSON 路径")
     p_search.set_defaults(func=cmd_search)
 
     p_retry = sub.add_parser("retry-failed", help="仅重试此前元信息抓取失败的 BV 号")

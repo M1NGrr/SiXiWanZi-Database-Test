@@ -1,4 +1,4 @@
-"""端到端自动化测试：建库、清洗、增量去重、FTS5 中文检索、场景初筛、切片规划与 FastAPI."""
+"""端到端自动化测试：建库、清洗、增量去重、FTS5 中文检索、声纹识别、人工校对与 FastAPI."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ from typing import Any, Dict, List
 import pytest
 from fastapi.testclient import TestClient
 
-from sixiwanzi_corpus.api import create_app
+from backend.app import create_app
 from sixiwanzi_corpus.bilibili_client import VideoInfo, VideoPageInfo
 from sixiwanzi_corpus.cleaner import clean_bcc_payload, clean_srt_text
-from sixiwanzi_corpus.clip_planner import plan_clip_job
 from sixiwanzi_corpus.config import load_config
 from sixiwanzi_corpus.db import CorpusDB
 from sixiwanzi_corpus.ingest import ingest_bvids, ingest_local_file, seed_demo_data
@@ -49,8 +48,8 @@ def test_wbi_signing_deterministic() -> None:
 def test_cleaner_bcc_and_srt() -> None:
     raw_bcc = {
         "body": [
-            {"from": 10.126, "to": 12.5, "content": "  嘉然\u200b今天  吃什么 &amp; 唱歌  "},
-            {"from": 10.13, "to": 12.5, "content": "嘉然今天 吃什么 & 唱歌"},  # 完全重复去重
+            {"from": 10.126, "to": 12.5, "content": "  沐霂\u200b今天  唱什么 &amp; 聊天  "},
+            {"from": 10.13, "to": 12.5, "content": "沐霂今天 唱什么 & 聊天"},  # 完全重复去重
             {"from": 13.0, "to": 14.0, "content": "[音乐]"},
             {"from": 15.0, "to": 14.0, "content": "..."},  # 纯标点噪声
             {"from": -2.0, "to": -1.0, "content": "负时间校正"},
@@ -62,21 +61,21 @@ def test_cleaner_bcc_and_srt() -> None:
     assert cleaned[0].end_sec == 0.0
     assert cleaned[0].content == "负时间校正"
     assert cleaned[1].start_sec == 10.13
-    assert cleaned[1].content == "嘉然今天 吃什么 & 唱歌"
+    assert cleaned[1].content == "沐霂今天 唱什么 & 聊天"
 
     # 校验繁转简归一化
     trad = clean_bcc_payload({"body": [{"from": 1.0, "to": 2.0, "content": "元宵節快樂，看我手語！"}]})
     assert trad[0].content == "元宵节快乐，看我手语！"
 
     srt = (
-        "1\n00:01:02,500 --> 00:01:05,250\n你好，枝江！\n\n"
+        "1\n00:01:02,500 --> 00:01:05,250\n你好，四禧丸子！\n\n"
         "2\n00:01:06,000 --> 00:01:08,000\n（掌声）\n"
     )
     srt_items = clean_srt_text(srt)
     assert len(srt_items) == 1
     assert srt_items[0].start_sec == 62.5
     assert srt_items[0].end_sec == 65.25
-    assert srt_items[0].content == "你好，枝江！"
+    assert srt_items[0].content == "你好，四禧丸子！"
 
 
 def test_full_pipeline_search_tagging_dedup_and_clips(tmp_path: Path) -> None:
@@ -141,19 +140,9 @@ def test_full_pipeline_search_tagging_dedup_and_clips(tmp_path: Path) -> None:
         == 1
     )
 
-    # 5. FFmpeg 切片清单规划（相邻两句自动合并为一段）
+    # 校验时间窗口上下文读取
     win = svc.get_subtitle_window("BV1DEMO000001", 1)
-    first_two_ids = [win["items"][0]["id"], win["items"][1]["id"]]
-    manifest = plan_clip_job(
-        db,
-        subtitle_ids=first_two_ids,
-        pad_before_sec=1.0,
-        pad_after_sec=1.0,
-        merge_gap_sec=3.0,
-    )
-    assert manifest["segment_count"] == 1
-    assert manifest["segments"][0]["subtitle_ids"] == first_two_ids
-    assert manifest["segments"][0]["ffmpeg_cut_cmd"][0] == "ffmpeg"
+    assert len(win["items"]) >= 2
 
 
 def test_local_import_and_mocked_bvid_incremental_ingest(tmp_path: Path) -> None:
@@ -288,11 +277,6 @@ def test_fastapi_endpoints_public_and_admin_separation(tmp_path: Path) -> None:
         json={"page": 1, "is_visible": 1},
     )
 
-    hit_id = sr["items"][0]["id"]
-    plan = loc_client.post("/api/v1/admin/clips/plan", json={"subtitle_ids": [hit_id]}).json()
-    assert plan["segment_count"] == 1
-    assert plan["segments"][0]["subtitle_ids"] == [hit_id]
-
 
 def test_domain_normalization_and_fuzzy_search(tmp_path: Path) -> None:
     # 1. Tier 1 & Tier 2 纠错与保护校验
@@ -356,16 +340,16 @@ def test_incremental_delta_sync_and_live_stats(tmp_path: Path) -> None:
     cloud_db.init_db()
 
     # 初始共同数据：旧分 P（2026-11-20）
-    v_old = VideoRecord(bvid="BV1SYNC00001", page=1, up_name="嘉然", pub_date="2026-11-20", subtitle_status="ok", scene_type="solo")
-    s_old = [SubtitleRow(up_name="嘉然", bvid="BV1SYNC00001", page=1, pub_date="2026-11-20", start_sec=10.0, end_sec=12.0, content="旧直播玉米粑粑")]
+    v_old = VideoRecord(bvid="BV1SYNC00001", page=1, up_name="沐霂", pub_date="2026-11-20", subtitle_status="ok")
+    s_old = [SubtitleRow(up_name="沐霂", bvid="BV1SYNC00001", page=1, pub_date="2026-11-20", start_sec=10.0, end_sec=12.0, content="旧直播小沐标测试")]
     local_db.save_video_and_subtitles(v_old, s_old)
     cloud_db.save_video_and_subtitles(v_old, s_old)
 
     # 本地新入库 1 场最新直播（2026-11-28），云端尚未同步
-    v_new = VideoRecord(bvid="BV1SYNC00002", page=1, up_name="思诺", pub_date="2026-11-28", subtitle_status="ok", scene_type="solo")
+    v_new = VideoRecord(bvid="BV1SYNC00002", page=1, up_name="梨安", pub_date="2026-11-28", subtitle_status="ok")
     s_new = [
-        SubtitleRow(up_name="思诺", bvid="BV1SYNC00002", page=1, pub_date="2026-11-28", start_sec=5.0, end_sec=8.0, content="小海诺增量同步成功啦"),
-        SubtitleRow(up_name="思诺", bvid="BV1SYNC00002", page=1, pub_date="2026-11-28", start_sec=9.0, end_sec=12.0, content="首页时间跨度也会自动更新"),
+        SubtitleRow(up_name="梨安", bvid="BV1SYNC00002", page=1, pub_date="2026-11-28", start_sec=5.0, end_sec=8.0, content="向心梨增量同步成功啦"),
+        SubtitleRow(up_name="梨安", bvid="BV1SYNC00002", page=1, pub_date="2026-11-28", start_sec=9.0, end_sec=12.0, content="首页时间跨度也会自动更新"),
     ]
     local_db.save_video_and_subtitles(v_new, s_new)
 

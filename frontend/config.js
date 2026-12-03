@@ -14,17 +14,5 @@ window.SIXIWANZI_CONFIG = {
   // 上游开源项目与原作者署名（MIT License）
   UPSTREAM_AUTHOR_NAME: "没品人类之一",
   UPSTREAM_AUTHOR_URL: "https://space.bilibili.com/396896138",
-  UPSTREAM_REPO_URL: "https://github.com/RicojrH/zhijiang-database",
-  HOT_KEYWORDS: [
-    "黑话",
-    "爆",
-    "羞死了",
-    "四禧丸子",
-    "小沐标",
-    "酥酥又",
-    "恬豆包",
-    "向心梨",
-    "大沐博士",
-    "唐豆人"
-  ]
+  UPSTREAM_REPO_URL: "https://github.com/RicojrH/zhijiang-database"
 };

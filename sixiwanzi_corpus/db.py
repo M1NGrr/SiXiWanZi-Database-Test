@@ -134,14 +134,6 @@ class CorpusDB:
             ).fetchone()
             return dict(row) if row else None
 
-    def is_video_ingested(self, bvid: str, page: int = 1) -> bool:
-        with self.session() as conn:
-            row = conn.execute(
-                "SELECT subtitle_status FROM videos WHERE bvid = ? AND page = ?",
-                (bvid, page),
-            ).fetchone()
-            return bool(row and row["subtitle_status"] == "ok")
-
     def get_bvid_total_duration(self, bvid: str) -> int:
         """返回该 BV 号在本地库中所有已登记分 P 的总时长（秒）."""
         with self.session() as conn:
@@ -435,7 +427,7 @@ class CorpusDB:
 
     def get_stats(self) -> Dict[str, Any]:
         with self.session() as conn:
-            # 全部聚合走轻量 videos 表（仅数千行，<3ms），避免在云端小内存机器上全表扫描 579 万行 subtitles
+            # 全部聚合走轻量 videos 表（仅数千行，<3ms），避免在云端小内存机器上全表扫描数百万行 subtitles
             summary = conn.execute(
                 """
                 SELECT COUNT(*) AS video_total,

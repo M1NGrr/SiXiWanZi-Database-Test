@@ -15,7 +15,7 @@
 本项目基于开源项目 **[RicojrH/zhijiang-database](https://github.com/RicojrH/zhijiang-database)**（枝江数据库）进行二次配置与适配开发，特此向原作者 **B 站 [`@没品人类之一`](https://space.bilibili.com/396896138)** 致谢！
 
 - 原项目核心架构（SQLite FTS5 中文分词检索、B 站回放增量抓取、GPU Whisper 补录流水线、分级纠错与模糊检索、前后端分离与增量热同步引擎）均源自上游仓库，并完整保留原 MIT 版权声明。
-- 本仓库主要完成面向 **四禧丸子（沐霂 / 又一 / 恬豆 / 梨安）** 的数据源配置、专有名词纠错与同音词表、场景识别关键词及前端视觉主题适配。
+- 本仓库主要完成面向 **四禧丸子（沐霂 / 又一 / 恬豆 / 梨安）** 的数据源配置、Qwen3-ASR-1.7B 统一转录与隔离缓存库定时同步流水线、5-Prototype CAM++ 声纹识别、专有名词纠错与同音词表及前端视觉主题适配。
 
 ---
 
@@ -35,13 +35,14 @@
 ## 核心特性
 
 - **前后端彻底分离**：
-  - `frontend/`：纯静态响应式公开前端（适配手机 / 平板 / 电脑），按 4 位成员官方应援色区分角色，支持成员多选、场景多选、上下双翻页/跳页、前后 25 秒上下文展开、一键复制与直达 B 站原视频时间戳；
+  - `frontend/`：纯静态响应式公开前端（适配手机 / 平板 / 电脑），按 4 位成员官方应援色区分角色，支持成员多选、声音来源筛选（主播原声 / 无关音轨）、上下双翻页/跳页、前后 25 秒上下文展开、一键复制与直达 B 站原视频时间戳；
   - `backend/`：FastAPI 后端区分 `public_app`（公网纯只读检索接口 `/api/v1/*`，零写操作、零 Cookie 暴露）与 `local_app`（本地运维管理 `/api/v1/admin/*` 与 `/debug` 调试台）。
 - **高性能中文全文检索**：SQLite WAL + FTS5 外部内容索引 + 中英混排字符级分词，支持单字、多词 AND、日期与 BV 号过滤。
-- **统一 Qwen3-ASR 采集与声纹分离闭环**：
-  - 直连 4 位成员 B 站「直播回放」列表（`series_id`），增量断点登记新分 P 元信息（不拉取低精度 B 站 `ai-zh` 字幕）；
+- **统一 Qwen3-ASR 采集、隔离缓存定时同步与声纹分离闭环**：
+  - 直连 4 位成员 B 站「直播回放」列表（`series_id`），增量登记新分 P 元信息（支持同 BV 追加新分 P 自动发现），并提供单视频主动补录后端入口（`run.py backfill-video`）以按投稿时间补录民间录播；
+  - 配套隔离缓存库定时同步与桌面提醒脚本（[scripts/auto_sync.ps1](scripts/auto_sync.ps1)、[scripts/manage_auto_sync_task.ps1](scripts/manage_auto_sync_task.ps1)、[scripts/pause_auto_sync.ps1](scripts/pause_auto_sync.ps1)），中间态完全在缓存库流转，仅彻底完工分 P 原子合入主库；
   - 全量录播统一由独立环境本地 GPU **`Qwen3-ASR-1.7B` + `Qwen3-ForcedAligner-0.6B`** 高速转录（[scripts/run_qwen3_correction.ps1](scripts/run_qwen3_correction.ps1)），结合成员定制热词上下文、NumPy 向量化能量 VAD、两段解耦动态分桶推理、停顿/防拉伸智能断句与 5-Prototype CAM++ 声纹识别，实现高精度中文口语字幕与精准时间戳。
-- **专有名词纠错、同音与数词双向模糊搜索**：内置 [config/correction_rules.json](config/correction_rules.json)（v1.2）分级纠错规则、同音/别称扩展词表（如 `四禧丸子`/`小沐标`/`向心梨`/`恬豆包` 等）及中文↔阿拉伯数词双向模糊检索（如 `39%` ↔ `百分之三十九`、`12点` ↔ `十二点`），全局繁转简（`zhconv`）。
+- **专有名词纠错、同音与数词双向模糊搜索**：内置 [config/correction_rules.json](config/correction_rules.json)（v1.3）分级纠错规则、同音/别称扩展词表（如 `四禧丸子`/`小沐标`/`向心梨`/`恬豆包` 等）及中文↔阿拉伯数词双向模糊检索（如 `39%` ↔ `百分之三十九`、`12点` ↔ `十二点`），全局繁转简（`zhconv`）。
 
 ---
 
@@ -58,7 +59,7 @@
 │   ├── index.html
 │   ├── styles.css
 │   ├── app.js
-│   └── config.js                # 唯一配置入口（API_BASE / 维护者 / 仓库链接 / 热门词）
+│   └── config.js                # 唯一配置入口（API_BASE / 维护者 / 仓库链接）
 ├── config/
 │   ├── up_list.json             # 4 位成员 UID、应援色、粉丝名与「直播回放」列表 ID
 │   ├── correction_rules.json    # Tier 1/2 专有名词纠错规则与 Tier 3 同音模糊词表

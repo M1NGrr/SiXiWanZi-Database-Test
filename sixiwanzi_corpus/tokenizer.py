@@ -22,8 +22,8 @@ def tokenize_for_fts(text: str) -> str:
     """生成写入 subtitles.content_fts 的空格分隔索引文本.
 
     示例:
-        '嘉然今天吃什么？A-SOUL太棒了！'
-        -> '嘉 然 今 天 吃 什 么 a soul 太 棒 了'
+        '沐霂今天唱什么？MUMU太棒了！'
+        -> '沐 霂 今 天 唱 什 么 mumu 太 棒 了'
     """
     return " ".join(tokenize_list(text))
 
@@ -32,8 +32,8 @@ def build_fts_query(raw_query: str) -> str:
     """将用户输入关键词安全转换为 SQLite FTS5 MATCH 表达式.
 
     规则:
-      - 以空格分隔的多个关键词按 AND 组合，例如 '嘉然 唱歌' -> '"嘉 然" AND "唱 歌"'
-      - 每个关键词内部转为 FTS5 精确短语，天然支持 1 字、2 字、长句、中英混排（如 'B站'、'A-SOUL'）
+      - 以空格分隔的多个关键词按 AND 组合，例如 '沐霂 唱歌' -> '"沐 霂" AND "唱 歌"'
+      - 每个关键词内部转为 FTS5 精确短语，天然支持 1 字、2 字、长句、中英混排（如 'B站'、'MUMU'）
       - 所有特殊字符均被过滤或引号转义，杜绝 FTS5 语法报错或注入
     """
     if not raw_query or not raw_query.strip():
