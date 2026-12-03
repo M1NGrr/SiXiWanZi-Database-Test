@@ -210,6 +210,46 @@
       transition: opacity .2s;
     }
     .toast.err { background: var(--danger); }
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 80;
+      background: rgba(15, 23, 42, 0.52);
+      display: flex; align-items: center; justify-content: center;
+      padding: 18px;
+    }
+    .modal-box {
+      background: var(--surface); border-radius: 14px; border: 1px solid var(--border);
+      width: 100%; max-width: 920px; max-height: 90vh;
+      display: flex; flex-direction: column; overflow: hidden;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.35);
+    }
+    .modal-head {
+      padding: 14px 18px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .modal-body { padding: 14px 18px; overflow-y: auto; flex: 1; }
+    .modal-foot {
+      padding: 12px 18px; border-top: 1px solid var(--border); background: #f8fafc;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .warn-banner {
+      background: var(--warn-soft); border: 1px solid #fde68a; color: #92400e;
+      border-radius: 8px; padding: 10px 12px; font-size: 12.5px; line-height: 1.55;
+      margin-bottom: 12px;
+    }
+    .rs-textarea {
+      width: 100%; min-height: 112px; padding: 10px 12px; font-size: 14px; line-height: 1.65;
+      border: 1px solid #cbd5e1; border-radius: 8px; font-family: inherit; resize: vertical;
+    }
+    .rs-table input[type="number"] {
+      width: 74px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 5px;
+      font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .rs-table input[type="text"] {
+      width: 100%; padding: 4px 7px; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 13px;
+    }
+    .rs-table select {
+      padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 12px; background: #fff;
+    }
   </style>
 </head>
 <body>
@@ -344,6 +384,8 @@
         <b id="rvSelectedCount">已选 0 条</b>
         <button class="qspk-btn" onclick="selectAllReview(true)">全选本页</button>
         <button class="qspk-btn" onclick="selectAllReview(false)">清空选择</button>
+        <button class="qspk-btn" style="border-color:#60a5fa;color:#bfdbfe;" onclick="openResegmentFromReview()">重分句 / 合并拆分</button>
+        <button class="qspk-btn" style="border-color:#f87171;color:#fecaca;" onclick="deleteSelectedFromReview()">删除选中</button>
       </div>
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
         <span style="font-size:12px;color:#94a3b8;">批量改为：</span>
@@ -576,6 +618,8 @@
             <option value="text">仅改字幕</option>
             <option value="speaker">仅改声音来源</option>
             <option value="both">同时修改</option>
+            <option value="resegment">重分句（合并/拆分/移字）</option>
+            <option value="delete">删除废句</option>
             <option value="revert">回滚记录</option>
           </select>
         </label>
@@ -764,6 +808,77 @@
     </div>
   </section>
 </main>
+
+<!-- 选区重分句 / 合并拆分 / 删除废句 弹窗 -->
+<div id="resegmentModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeResegmentModal()">
+  <div class="modal-box">
+    <div class="modal-head">
+      <div>
+        <b style="font-size:15.5px;" id="rsModalTitle">选区重分句 / 合并拆分</b>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px;" id="rsModalMeta"></div>
+      </div>
+      <button type="button" class="btn sec sm" onclick="closeResegmentModal()">关闭 (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <div class="warn-banner">
+        <b>锁库与声纹同步提醒：</b>重分句保存后会自动锁定新字幕正文（<code>content_locked=1</code>），并使默认 Qwen3 整分 P 重录跳过本分 P。
+        <b>请务必在下方核对每句文字的同时，顺手把各句的声音来源（声纹标签）一起校正</b>，以免后续转录及声纹重跑受锁定影响。
+        （误操作可在「校对历史与回滚」中一键无损恢复原选区）
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+        <span style="font-size:12.5px;font-weight:600;color:var(--text);">
+          快速分行编辑（每一行 = 最终一条字幕；删回车即合并，敲回车即拆分，剪切字即移界，清空即删除）：
+        </span>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <button type="button" class="btn sec sm" onclick="mergeResegmentText()">一键合并为一行</button>
+          <button type="button" class="btn sec sm" onclick="splitResegmentByPunct()">按句末标点断行</button>
+          <button type="button" class="btn sec sm" onclick="recalcResegmentTimestamps(true)">按字数重算时间</button>
+          <button type="button" class="btn danger sm" onclick="clearResegmentText()">清空（删除废句）</button>
+        </div>
+      </div>
+      <textarea id="rsTextArea" class="rs-textarea" oninput="syncResegmentRowsFromText()" placeholder="每行对应一条新字幕；若全部清空则表示删除所选原字幕"></textarea>
+
+      <div style="margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span style="font-size:12.5px;font-weight:600;color:var(--text);">
+            逐句时间戳与声音来源核对（共 <b id="rsLineCount">0</b> 条新字幕）：
+          </span>
+          <span style="font-size:11.5px;color:var(--muted);">可将含混音长句拆成「无关音轨」+「主播原声」分别标记</span>
+        </div>
+        <div style="overflow:auto;max-height:270px;border:1px solid var(--border);border-radius:8px;">
+          <table class="rs-table">
+            <thead>
+              <tr>
+                <th style="width:42px;">#</th>
+                <th style="width:168px;">起止秒 (start ~ end)</th>
+                <th>字幕正文（与上方实时同步）</th>
+                <th style="width:215px;">声音来源 / 成员</th>
+              </tr>
+            </thead>
+            <tbody id="rsRowsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;flex:1;min-width:260px;">
+        <label style="font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:5px;flex:1;min-width:180px;">
+          <span>备注：</span>
+          <input id="rsNoteInput" type="text" placeholder="可选，如：合并碎句 / 拆分混音句" style="flex:1;padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12.5px;" />
+        </label>
+        <label style="font-size:12.5px;color:var(--text);display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+          <input id="rsLockSpeaker" type="checkbox" checked />
+          同步锁定各句声音来源
+        </label>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button type="button" class="btn sec" onclick="closeResegmentModal()">取消</button>
+        <button type="button" class="btn ok" id="rsSubmitBtn" onclick="submitResegmentModal()">确认保存重分句</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <div id="toast" class="toast hidden"></div>
 
@@ -1100,6 +1215,7 @@ function renderSearchCard(it) {
         <div>${esc(it.title)}${it.part_title && it.part_title !== it.title ? ' · ' + esc(it.part_title) : ''}</div>
         <div class="card-actions">
           <button class="btn sec sm" onclick="toggleInlineEdit(${it.id}, 'search')">校对字幕/来源</button>
+          <button class="btn sec sm" onclick="openResegmentSingle(${it.id}, 'search')">拆/重分句</button>
           <button class="link-btn" onclick="toggleContext(${it.id}, '${esc(it.bvid)}', ${it.page}, ${it.start_sec}, 'search')">前后上下文(可批量改)</button>
           <button class="link-btn" onclick="jumpToTimeline('${esc(it.bvid)}', ${it.page}, ${Math.max(0, Math.floor(it.start_sec - 30))})">时间轴校对</button>
           <button class="link-btn" onclick="copyText('${esc(it.jump_url)}', this)">复制链接</button>
@@ -1174,7 +1290,14 @@ async function toggleContext(subId, bvid, page, startSec, scope) {
   const r = await fetch(`/api/v1/videos/${encodeURIComponent(bvid)}/subtitles?page=${page}&start_sec=${Math.max(0, startSec - 25)}&end_sec=${startSec + 25}&limit=40`);
   const data = await r.json();
   if (!data.items || !data.items.length) { el.textContent = '暂无上下文数据'; return; }
-  ctxCache.set(subId, data.items);
+  const hostItem = lastSearchItems.get(subId) || rvItems.find(x => x.id === subId) || {};
+  const enriched = data.items.map(x => ({
+    ...x,
+    bvid: x.bvid || bvid,
+    page: x.page || page,
+    up_name: x.up_name || hostItem.up_name || ''
+  }));
+  ctxCache.set(subId, enriched);
   ctxSelectedMap.set(subId, new Set());
   ctxLastIdxMap.set(subId, -1);
   renderContextBox(subId, scope);
@@ -1197,6 +1320,8 @@ function renderContextBox(hostSubId, scope) {
         ${MEMBERS.map(m => `<button type="button" class="qspk-btn" onclick="ctxBatchSpeaker(${hostSubId}, '${scope}', 'host', '${m}')">${m}原声</button>`).join('')}
         <button type="button" class="qspk-btn" onclick="ctxBatchSpeaker(${hostSubId}, '${scope}', 'mixed', '')">含混音</button>
         <button type="button" class="qspk-btn" onclick="ctxBatchSpeaker(${hostSubId}, '${scope}', 'external', '')">无关音轨</button>
+        <button type="button" class="qspk-btn" style="border-color:#2563eb;color:#1d4ed8;font-weight:600;" onclick="openResegmentFromCtx(${hostSubId}, '${scope}')">重分句/合并拆分</button>
+        <button type="button" class="qspk-btn" style="border-color:#fca5a5;color:#dc2626;" onclick="deleteSelectedFromCtx(${hostSubId}, '${scope}')">删除选中</button>
       ` : ''}
     </div>
   `;
@@ -1348,6 +1473,7 @@ function renderReviewCard(it, idx) {
         <div>${esc(it.title)}${it.part_title && it.part_title !== it.title ? ' · ' + esc(it.part_title) : ''}</div>
         <div class="card-actions">
           <button class="btn sec sm" onclick="toggleInlineEdit(${it.id}, 'review')">校对字幕/来源</button>
+          <button class="btn sec sm" onclick="openResegmentSingle(${it.id}, 'review')">拆/重分句</button>
           <button class="link-btn" onclick="toggleContext(${it.id}, '${esc(it.bvid)}', ${it.page}, ${it.start_sec}, 'review')">前后上下文</button>
           <a class="link-btn" href="${esc(it.jump_url)}" target="_blank" rel="noopener noreferrer">打开 B 站 (${esc(it.start_hms)}) ↗</a>
         </div>
@@ -2096,7 +2222,14 @@ async function loadEdits(page) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty">暂无人工校对记录。</td></tr>';
     return;
   }
-  const typeMap = { text: '改字幕', speaker: '改来源', both: '改字幕+来源', revert: '回滚' };
+  const typeMap = {
+    text: '改字幕',
+    speaker: '改来源',
+    both: '改字幕+来源',
+    resegment: '重分句',
+    delete: '删除废句',
+    revert: '回滚'
+  };
   tbody.innerHTML = data.items.map(e => {
     const textChanged = e.old_content !== e.new_content;
     const spkChanged = e.old_speaker_label !== e.new_speaker_label || e.old_speaker_name !== e.new_speaker_name;
@@ -2139,10 +2272,351 @@ async function revertEdit(editId) {
   const r = await fetch(`/api/v1/admin/edits/${editId}/revert`, { method: 'POST' });
   const data = await r.json();
   if (!r.ok) { showToast(data.detail || '回滚失败', true); return; }
-  showToast(`已回滚校对记录 #${editId} ✓`);
-  applyUpdatedItemToViews(data.subtitle, 'search');
+  const extra = data.restored_count ? `（已恢复 ${data.restored_count} 条原字幕）` : '';
+  showToast(`已回滚校对记录 #${editId}${extra} ✓`);
+  if (data.subtitle) applyUpdatedItemToViews(data.subtitle, 'search');
   loadEdits(edPageNum);
+  loadStats();
 }
+
+// ===== 选区重分句 / 合并拆分 / 删除废句 弹窗逻辑 =====
+let rsState = {
+  sourceItems: [],
+  rows: [],
+  bvid: '',
+  page: 1,
+  upName: '',
+  winStart: 0,
+  winEnd: 0,
+  originScope: 'search',
+  originHostSubId: null
+};
+
+function fmtSecHmsShort(sec) {
+  const s = Math.max(0, Math.floor(Number(sec || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(rem)}` : `${pad(m)}:${pad(rem)}`;
+}
+
+function openResegmentSingle(subId, scope) {
+  const item = scope === 'review'
+    ? rvItems.find(x => x.id === subId)
+    : lastSearchItems.get(subId);
+  if (!item) { showToast('未找到该字幕记录', true); return; }
+  openResegmentModal([item], scope, null);
+}
+
+function openResegmentFromReview() {
+  const picked = rvItems.filter(x => rvSelectedIds.has(x.id));
+  if (!picked.length) { showToast('请先勾选至少一条字幕', true); return; }
+  openResegmentModal(picked, 'review', null);
+}
+
+function openResegmentFromCtx(hostSubId, scope) {
+  const list = ctxCache.get(hostSubId) || [];
+  const sel = ctxSelectedMap.get(hostSubId) || new Set();
+  const picked = list.filter(x => sel.has(x.id));
+  if (!picked.length) { showToast('请先在上下文中勾选至少一条字幕', true); return; }
+  openResegmentModal(picked, 'ctx-' + scope, hostSubId);
+}
+
+async function deleteSelectedFromReview() {
+  const picked = rvItems.filter(x => rvSelectedIds.has(x.id));
+  if (!picked.length) { showToast('请先勾选至少一条要删除的字幕', true); return; }
+  await quickDeleteSubtitles(picked, 'review', null);
+}
+
+async function deleteSelectedFromCtx(hostSubId, scope) {
+  const list = ctxCache.get(hostSubId) || [];
+  const sel = ctxSelectedMap.get(hostSubId) || new Set();
+  const picked = list.filter(x => sel.has(x.id));
+  if (!picked.length) { showToast('请先在上下文中勾选要删除的字幕', true); return; }
+  await quickDeleteSubtitles(picked, 'ctx-' + scope, hostSubId);
+}
+
+async function quickDeleteSubtitles(items, originScope, originHostSubId) {
+  const bvSet = new Set(items.map(x => `${x.bvid}#${x.page}`));
+  if (bvSet.size !== 1) {
+    showToast('批量删除仅支持同一场次同一分 P 内的连续字幕', true);
+    return;
+  }
+  const preview = items.slice(0, 3).map(x => `「${x.content}」`).join('\n');
+  if (!window.confirm(`确认删除选中的 ${items.length} 条字幕？\n\n${preview}${items.length > 3 ? '\n...' : ''}\n\n（误删可在「校对历史与回滚」一键无损恢复）`)) {
+    return;
+  }
+  const r = await fetch('/api/v1/admin/subtitles/resegment', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      subtitle_ids: items.map(x => x.id),
+      segments: [],
+      note: `删除 ${items.length} 条废句`
+    })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '删除失败', true); return; }
+  showToast(`已删除 ${data.deleted_count} 条字幕（可在校对历史一键回滚） ✓`);
+  await refreshAfterResegment(originScope, originHostSubId, items[0]);
+}
+
+function openResegmentModal(items, originScope, originHostSubId) {
+  const sorted = [...items].sort((a, b) => (a.start_sec - b.start_sec) || (a.id - b.id));
+  const bvSet = new Set(sorted.map(x => `${x.bvid}#${x.page}`));
+  if (bvSet.size !== 1) {
+    showToast('请仅选择同一场次、同一分 P 内的连续相邻字幕进行重分句', true);
+    return;
+  }
+  const first = sorted[0];
+  const winStart = Math.min(...sorted.map(x => Number(x.start_sec)));
+  const winEnd = Math.max(...sorted.map(x => Number(x.end_sec)));
+  const upName = first.up_name || '';
+
+  rsState = {
+    sourceItems: sorted,
+    rows: sorted.map(x => ({
+      start_sec: Number(Number(x.start_sec).toFixed(2)),
+      end_sec: Number(Number(x.end_sec).toFixed(2)),
+      content: String(x.content || '').trim(),
+      speaker_label: x.speaker_label || 'unknown',
+      speaker_name: x.speaker_name || upName || '沐霂',
+      manualTime: false
+    })),
+    bvid: first.bvid,
+    page: Number(first.page || 1),
+    upName,
+    winStart,
+    winEnd,
+    originScope,
+    originHostSubId
+  };
+
+  document.getElementById('rsModalTitle').textContent =
+    sorted.length === 1 ? '单条字幕拆分 / 重分句' : `选区重分句（已选 ${sorted.length} 条连续字幕）`;
+  document.getElementById('rsModalMeta').textContent =
+    `${upName ? upName + ' · ' : ''}${rsState.bvid} P${rsState.page} · 总时间窗 ${fmtSecHmsShort(winStart)} (${winStart.toFixed(2)}s) ~ ${fmtSecHmsShort(winEnd)} (${winEnd.toFixed(2)}s)`;
+  document.getElementById('rsTextArea').value = rsState.rows.map(r => r.content).join('\n');
+  document.getElementById('rsNoteInput').value = '';
+  document.getElementById('rsLockSpeaker').checked = true;
+  renderResegmentRowsTable();
+  document.getElementById('resegmentModal').classList.remove('hidden');
+  document.getElementById('rsTextArea').focus();
+}
+
+function closeResegmentModal() {
+  document.getElementById('resegmentModal').classList.add('hidden');
+}
+
+function distributeTimestampsByChars(lines, winStart, winEnd) {
+  const n = lines.length;
+  if (n === 0) return [];
+  const span = Math.max(0, winEnd - winStart);
+  const weights = lines.map(t => Math.max(1, String(t || '').replace(/\s+/g, '').length));
+  const totalW = weights.reduce((a, b) => a + b, 0) || n;
+  const out = [];
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    const st = Number((winStart + (span * acc) / totalW).toFixed(2));
+    acc += weights[i];
+    const ed = i === n - 1
+      ? Number(winEnd.toFixed(2))
+      : Number((winStart + (span * acc) / totalW).toFixed(2));
+    out.push([st, Math.max(st, ed)]);
+  }
+  return out;
+}
+
+function syncResegmentRowsFromText() {
+  const raw = document.getElementById('rsTextArea').value;
+  const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const prevRows = rsState.rows || [];
+  const defaultSrc = rsState.sourceItems[0] || {};
+  const times = distributeTimestampsByChars(lines, rsState.winStart, rsState.winEnd);
+  const sameCount = lines.length === prevRows.length;
+
+  rsState.rows = lines.map((txt, idx) => {
+    const inherit = prevRows[idx] || prevRows[prevRows.length - 1] || defaultSrc;
+    const keepManual = sameCount && prevRows[idx] && prevRows[idx].manualTime;
+    return {
+      start_sec: keepManual ? prevRows[idx].start_sec : times[idx][0],
+      end_sec: keepManual ? prevRows[idx].end_sec : times[idx][1],
+      content: txt,
+      speaker_label: inherit.speaker_label || 'unknown',
+      speaker_name: inherit.speaker_name || rsState.upName || '沐霂',
+      manualTime: Boolean(keepManual)
+    };
+  });
+  renderResegmentRowsTable();
+}
+
+function recalcResegmentTimestamps(showFeedback) {
+  const lines = rsState.rows.map(r => r.content);
+  const times = distributeTimestampsByChars(lines, rsState.winStart, rsState.winEnd);
+  rsState.rows.forEach((r, idx) => {
+    r.start_sec = times[idx][0];
+    r.end_sec = times[idx][1];
+    r.manualTime = false;
+  });
+  renderResegmentRowsTable();
+  if (showFeedback) showToast('已按各句字数比例重新分配时间戳');
+}
+
+function mergeResegmentText() {
+  const raw = document.getElementById('rsTextArea').value;
+  const merged = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('');
+  document.getElementById('rsTextArea').value = merged;
+  syncResegmentRowsFromText();
+}
+
+function splitResegmentByPunct() {
+  const raw = document.getElementById('rsTextArea').value;
+  const joined = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean).join('');
+  const broken = joined.replace(/([。！？!?…]+)(?=[^\s\n])/g, '$1\n').trim();
+  document.getElementById('rsTextArea').value = broken;
+  syncResegmentRowsFromText();
+}
+
+function clearResegmentText() {
+  document.getElementById('rsTextArea').value = '';
+  syncResegmentRowsFromText();
+}
+
+function onRsRowFieldChange(idx, field, val) {
+  const row = rsState.rows[idx];
+  if (!row) return;
+  if (field === 'start_sec' || field === 'end_sec') {
+    row[field] = Number(parseFloat(val || '0').toFixed(2));
+    row.manualTime = true;
+  } else if (field === 'content') {
+    row.content = String(val || '');
+    document.getElementById('rsTextArea').value = rsState.rows.map(r => r.content).join('\n');
+  } else if (field === 'speaker_label') {
+    row.speaker_label = val;
+    if (val === 'external' || val === 'unknown') row.speaker_name = '';
+    else if (!row.speaker_name) row.speaker_name = rsState.upName || '沐霂';
+    renderResegmentRowsTable();
+  } else if (field === 'speaker_name') {
+    row.speaker_name = val;
+  }
+}
+
+function renderResegmentRowsTable() {
+  const rows = rsState.rows || [];
+  document.getElementById('rsLineCount').textContent = String(rows.length);
+  const submitBtn = document.getElementById('rsSubmitBtn');
+  if (rows.length === 0) {
+    submitBtn.textContent = `确认删除这 ${rsState.sourceItems.length} 条原字幕`;
+    submitBtn.className = 'btn danger';
+  } else {
+    submitBtn.textContent = `确认保存重分句（${rsState.sourceItems.length} → ${rows.length} 条）`;
+    submitBtn.className = 'btn ok';
+  }
+
+  const tbody = document.getElementById('rsRowsTbody');
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty" style="padding:18px;color:var(--danger);">当前为 0 条新字幕，点击右下角将删除所选原字幕（可在校对历史中一键回滚）。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map((r, idx) => {
+    const showMember = r.speaker_label === 'host' || r.speaker_label === 'mixed';
+    const curName = r.speaker_name || rsState.upName || '沐霂';
+    const memberOpts = MEMBERS.map(m => `<option value="${m}" ${curName === m ? 'selected' : ''}>${m}</option>`).join('');
+    return `
+      <tr>
+        <td><b>${idx + 1}</b></td>
+        <td style="white-space:nowrap;">
+          <input type="number" step="0.01" min="0" value="${r.start_sec}" onchange="onRsRowFieldChange(${idx}, 'start_sec', this.value)" />
+          <span>~</span>
+          <input type="number" step="0.01" min="0" value="${r.end_sec}" onchange="onRsRowFieldChange(${idx}, 'end_sec', this.value)" />
+        </td>
+        <td>
+          <input type="text" value="${esc(r.content)}" oninput="onRsRowFieldChange(${idx}, 'content', this.value)" />
+        </td>
+        <td style="white-space:nowrap;">
+          <select onchange="onRsRowFieldChange(${idx}, 'speaker_label', this.value)">
+            <option value="host" ${r.speaker_label === 'host' ? 'selected' : ''}>主播原声</option>
+            <option value="mixed" ${r.speaker_label === 'mixed' ? 'selected' : ''}>含混音</option>
+            <option value="external" ${r.speaker_label === 'external' ? 'selected' : ''}>无关音轨</option>
+            <option value="unknown" ${r.speaker_label === 'unknown' ? 'selected' : ''}>未识别</option>
+          </select>
+          ${showMember ? `<select onchange="onRsRowFieldChange(${idx}, 'speaker_name', this.value)">${memberOpts}</select>` : ''}
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function submitResegmentModal() {
+  const lockSpeaker = document.getElementById('rsLockSpeaker').checked;
+  const note = document.getElementById('rsNoteInput').value.trim();
+  const rows = (rsState.rows || []).map(r => ({
+    start_sec: Number(r.start_sec),
+    end_sec: Number(r.end_sec),
+    content: String(r.content || '').trim(),
+    speaker_label: r.speaker_label || 'unknown',
+    speaker_name: (r.speaker_label === 'host' || r.speaker_label === 'mixed') ? (r.speaker_name || rsState.upName || null) : '',
+    lock_speaker: lockSpeaker
+  }));
+
+  if (rows.length === 0) {
+    if (!window.confirm(`确认删除选中的 ${rsState.sourceItems.length} 条原字幕？\n（可在「校对历史与回滚」一键无损恢复）`)) return;
+  } else {
+    for (let i = 0; i < rows.length; i++) {
+      if (!rows[i].content) { showToast(`第 ${i + 1} 条正文不能为空`, true); return; }
+      if (Number.isNaN(rows[i].start_sec) || Number.isNaN(rows[i].end_sec) || rows[i].end_sec < rows[i].start_sec) {
+        showToast(`第 ${i + 1} 条起止时间无效（需满足 start <= end）`, true);
+        return;
+      }
+    }
+  }
+
+  const r = await fetch('/api/v1/admin/subtitles/resegment', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      subtitle_ids: rsState.sourceItems.map(x => x.id),
+      segments: rows,
+      note
+    })
+  });
+  const data = await r.json();
+  if (!r.ok) { showToast(data.detail || '重分句保存失败', true); return; }
+
+  closeResegmentModal();
+  showToast(
+    data.edit_type === 'delete'
+      ? `已删除 ${data.deleted_count} 条废句（可一键回滚） ✓`
+      : `重分句已保存：${data.deleted_count} 条 → ${data.inserted_count} 条（已锁定正文，可一键回滚） ✓`
+  );
+  await refreshAfterResegment(rsState.originScope, rsState.originHostSubId, rsState.sourceItems[0]);
+}
+
+async function refreshAfterResegment(originScope, originHostSubId, sampleItem) {
+  await loadStats();
+  if (originScope === 'review') {
+    rvSelectedIds.clear();
+    await loadReviewQueue(rvPageNum);
+  } else if (originScope === 'search') {
+    if (hasQuery()) await runSearch(currentPage);
+  } else if (originScope && originScope.startsWith('ctx-') && originHostSubId != null) {
+    const baseScope = originScope.slice(4);
+    const el = document.getElementById(`ctx-${baseScope}-${originHostSubId}`);
+    if (el && sampleItem) {
+      el.classList.add('hidden');
+      await toggleContext(originHostSubId, sampleItem.bvid, sampleItem.page, sampleItem.start_sec, baseScope);
+    }
+    if (baseScope === 'review') await loadReviewQueue(rvPageNum);
+    else if (hasQuery()) await runSearch(currentPage);
+  }
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !document.getElementById('resegmentModal').classList.contains('hidden')) {
+    closeResegmentModal();
+  }
+});
 
 // ===== 5. 已入库场次 =====
 async function loadVideos() {

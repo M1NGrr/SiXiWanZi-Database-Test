@@ -125,6 +125,18 @@ class CorpusDB:
             conn.execute(
                 "ALTER TABLE subtitles ADD COLUMN speaker_locked INTEGER NOT NULL DEFAULT 0"
             )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS subtitle_resegment_snapshots (
+                edit_id     INTEGER PRIMARY KEY,
+                bvid        TEXT    NOT NULL,
+                page        INTEGER NOT NULL DEFAULT 1,
+                before_json TEXT    NOT NULL,
+                after_json  TEXT    NOT NULL,
+                created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            )
+            """
+        )
 
     def get_video(self, bvid: str, page: int = 1) -> Optional[Dict[str, Any]]:
         with self.session() as conn:
@@ -820,6 +832,226 @@ class CorpusDB:
             "edit_ids": edit_ids,
         }
 
+    def resegment_subtitles(
+        self,
+        subtitle_ids: Sequence[int],
+        new_segments: Sequence[Dict[str, Any]],
+        *,
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """选区重分句（支持合并、拆分、移字改界、微调时间戳、同步改声纹与删除废句），带完整快照可一键回滚."""
+        clean_ids = sorted({int(x) for x in subtitle_ids if int(x) > 0})
+        if not clean_ids:
+            raise ValueError("请至少选择一条字幕")
+
+        cleaned_new: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(new_segments or []):
+            txt = " ".join(str(seg.get("content") or "").strip().split())
+            if not txt:
+                raise ValueError(f"第 {idx + 1} 条新字幕正文不能为空（若要删除废句请移除该行）")
+            try:
+                st = round(float(seg["start_sec"]), 2)
+                ed = round(float(seg["end_sec"]), 2)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"第 {idx + 1} 条新字幕起止时间无效") from exc
+            if st < 0 or ed < st:
+                raise ValueError(f"第 {idx + 1} 条新字幕时间非法：{st}s ~ {ed}s（需满足 0 <= start <= end）")
+            cleaned_new.append(
+                {
+                    "start_sec": st,
+                    "end_sec": ed,
+                    "content": txt,
+                    "speaker_label": str(seg.get("speaker_label") or "unknown").strip(),
+                    "speaker_name": seg.get("speaker_name"),
+                    "lock_speaker": bool(seg.get("lock_speaker", True)),
+                }
+            )
+
+        with self.session() as conn:
+            self._ensure_schema_migrations(conn)
+            ph = ",".join("?" for _ in clean_ids)
+            old_rows = conn.execute(
+                f"""
+                SELECT id, up_name, bvid, page, pub_date, start_sec, end_sec,
+                       content, scene_type, is_visible, source,
+                       speaker_label, speaker_name, speaker_sim,
+                       content_locked, speaker_locked
+                  FROM subtitles
+                 WHERE id IN ({ph})
+                 ORDER BY start_sec ASC, end_sec ASC, id ASC
+                """,
+                clean_ids,
+            ).fetchall()
+            if len(old_rows) != len(clean_ids):
+                found_ids = {int(r["id"]) for r in old_rows}
+                missing = [i for i in clean_ids if i not in found_ids]
+                raise KeyError(f"部分字幕不存在或已被删除: {missing}")
+
+            bvids = {str(r["bvid"]) for r in old_rows}
+            pages = {int(r["page"]) for r in old_rows}
+            if len(bvids) != 1 or len(pages) != 1:
+                raise ValueError("重分句所选字幕必须属于同一场次（相同 BV 号与分 P）")
+
+            bvid = str(old_rows[0]["bvid"])
+            page = int(old_rows[0]["page"])
+            up_name = str(old_rows[0]["up_name"])
+            pub_date = str(old_rows[0]["pub_date"])
+            scene_type = str(old_rows[0]["scene_type"] or "unknown")
+            is_visible = int(old_rows[0]["is_visible"] if old_rows[0]["is_visible"] is not None else 1)
+            source = str(old_rows[0]["source"] or "qwen3_asr")
+
+            # 校验选区在该分 P 时间轴上是连续相邻的，防止跨段误合并中间未选中的字幕
+            if len(old_rows) > 1:
+                min_st = float(old_rows[0]["start_sec"])
+                max_st = float(old_rows[-1]["start_sec"])
+                span_rows = conn.execute(
+                    """
+                    SELECT id
+                      FROM subtitles
+                     WHERE bvid = ? AND page = ?
+                       AND start_sec >= ? AND start_sec <= ?
+                     ORDER BY start_sec ASC, end_sec ASC, id ASC
+                    """,
+                    (bvid, page, min_st, max_st),
+                ).fetchall()
+                span_ids = [int(r["id"]) for r in span_rows]
+                sel_set = set(clean_ids)
+                positions = [i for i, sid in enumerate(span_ids) if sid in sel_set]
+                if not positions or (positions[-1] - positions[0] + 1) != len(clean_ids):
+                    raise ValueError("所选字幕之间夹有未选中的其他字幕，请仅选择连续相邻的字幕进行重分句")
+
+            before_snapshot = [dict(r) for r in old_rows]
+            win_start = min(float(r["start_sec"]) for r in old_rows)
+            win_end = max(float(r["end_sec"]) for r in old_rows)
+            first_old = old_rows[0]
+
+            # 删除原选区行（触发器自动从 subtitles_fts 删除旧词条）
+            conn.execute(f"DELETE FROM subtitles WHERE id IN ({ph})", clean_ids)
+
+            inserted_rows: List[Dict[str, Any]] = []
+            try:
+                for seg in cleaned_new:
+                    norm_lbl, norm_name = self._normalize_speaker_fields(
+                        seg["speaker_label"], seg["speaker_name"], fallback_up_name=up_name
+                    )
+                    spk_locked = 1 if (seg["lock_speaker"] and norm_lbl != "unknown") else 0
+                    cur = conn.execute(
+                        """
+                        INSERT INTO subtitles (
+                            up_name, bvid, page, pub_date, start_sec, end_sec,
+                            content, content_fts, scene_type, is_visible, source,
+                            speaker_label, speaker_name, speaker_sim,
+                            content_locked, speaker_locked
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)
+                        """,
+                        (
+                            up_name,
+                            bvid,
+                            page,
+                            pub_date,
+                            seg["start_sec"],
+                            seg["end_sec"],
+                            seg["content"],
+                            tokenize_for_fts(seg["content"]),
+                            scene_type,
+                            is_visible,
+                            source,
+                            norm_lbl,
+                            norm_name,
+                            spk_locked,
+                        ),
+                    )
+                    new_id = int(cur.lastrowid)
+                    new_row = conn.execute(
+                        """
+                        SELECT id, up_name, bvid, page, pub_date, start_sec, end_sec,
+                               content, speaker_label, speaker_name, speaker_sim,
+                               content_locked, speaker_locked
+                          FROM subtitles
+                         WHERE id = ?
+                        """,
+                        (new_id,),
+                    ).fetchone()
+                    inserted_rows.append(dict(new_row))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    "新分句中存在完全相同的起止时间与正文（或与同分 P 已有字幕重复），请微调时间或正文后再保存"
+                ) from exc
+
+            edit_type = "delete" if not inserted_rows else "resegment"
+            old_summary = " ⏎ ".join(str(r["content"]) for r in old_rows)
+            new_summary = (
+                "（已删除）"
+                if not inserted_rows
+                else " ⏎ ".join(str(r["content"]) for r in inserted_rows)
+            )
+            default_note = (
+                f"删除 {len(old_rows)} 条字幕"
+                if edit_type == "delete"
+                else f"重分句：{len(old_rows)} 条 -> {len(inserted_rows)} 条"
+            )
+            cur_ev = conn.execute(
+                """
+                INSERT INTO subtitle_edits (
+                    subtitle_id, bvid, page, start_sec, end_sec, edit_type,
+                    old_content, new_content,
+                    old_speaker_label, old_speaker_name,
+                    new_speaker_label, new_speaker_name, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(first_old["id"]),
+                    bvid,
+                    page,
+                    win_start,
+                    win_end,
+                    edit_type,
+                    old_summary,
+                    new_summary,
+                    str(first_old["speaker_label"] or "unknown"),
+                    str(first_old["speaker_name"] or ""),
+                    str(inserted_rows[0]["speaker_label"]) if inserted_rows else "unknown",
+                    str(inserted_rows[0]["speaker_name"]) if inserted_rows else "",
+                    str(note or "").strip()[:300] or default_note,
+                ),
+            )
+            edit_id = int(cur_ev.lastrowid)
+
+            conn.execute(
+                """
+                INSERT INTO subtitle_resegment_snapshots (edit_id, bvid, page, before_json, after_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    edit_id,
+                    bvid,
+                    page,
+                    json.dumps(before_snapshot, ensure_ascii=False),
+                    json.dumps([int(r["id"]) for r in inserted_rows], ensure_ascii=False),
+                ),
+            )
+
+            conn.execute(
+                """
+                UPDATE videos
+                   SET line_count = (SELECT COUNT(*) FROM subtitles WHERE bvid = ? AND page = ?),
+                       updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE bvid = ? AND page = ?
+                """,
+                (bvid, page, bvid, page),
+            )
+
+            return {
+                "status": "ok",
+                "edit_id": edit_id,
+                "edit_type": edit_type,
+                "bvid": bvid,
+                "page": page,
+                "deleted_count": len(old_rows),
+                "inserted_count": len(inserted_rows),
+                "segments": inserted_rows,
+            }
+
     def list_subtitle_edits(
         self,
         *,
@@ -879,6 +1111,151 @@ class CorpusDB:
             if not ev:
                 raise KeyError(f"未找到校对记录: edit_id={edit_id}")
 
+            ev_type = str(ev["edit_type"])
+
+            # 选区重分句 / 删除的整批无损回滚
+            if ev_type in ("resegment", "delete"):
+                self._ensure_schema_migrations(conn)
+                snap = conn.execute(
+                    "SELECT * FROM subtitle_resegment_snapshots WHERE edit_id = ?",
+                    (int(edit_id),),
+                ).fetchone()
+                if not snap:
+                    raise KeyError(f"未找到该次重分句/删除的回滚快照: edit_id={edit_id}")
+                before_rows = json.loads(str(snap["before_json"]))
+                after_ids = [int(x) for x in json.loads(str(snap["after_json"])) if int(x) > 0]
+                if after_ids:
+                    ph_del = ",".join("?" for _ in after_ids)
+                    conn.execute(f"DELETE FROM subtitles WHERE id IN ({ph_del})", after_ids)
+
+                restored_rows: List[Dict[str, Any]] = []
+                try:
+                    for br in before_rows:
+                        orig_id = int(br["id"])
+                        id_taken = conn.execute(
+                            "SELECT 1 FROM subtitles WHERE id = ?", (orig_id,)
+                        ).fetchone()
+                        content_str = str(br["content"])
+                        fts_str = tokenize_for_fts(content_str)
+                        if id_taken is None:
+                            conn.execute(
+                                """
+                                INSERT INTO subtitles (
+                                    id, up_name, bvid, page, pub_date, start_sec, end_sec,
+                                    content, content_fts, scene_type, is_visible, source,
+                                    speaker_label, speaker_name, speaker_sim,
+                                    content_locked, speaker_locked
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    orig_id,
+                                    str(br["up_name"]),
+                                    str(br["bvid"]),
+                                    int(br["page"]),
+                                    str(br["pub_date"]),
+                                    float(br["start_sec"]),
+                                    float(br["end_sec"]),
+                                    content_str,
+                                    fts_str,
+                                    str(br.get("scene_type") or "unknown"),
+                                    int(br.get("is_visible") if br.get("is_visible") is not None else 1),
+                                    str(br.get("source") or "qwen3_asr"),
+                                    str(br.get("speaker_label") or "unknown"),
+                                    str(br.get("speaker_name") or ""),
+                                    br.get("speaker_sim"),
+                                    int(br.get("content_locked") or 0),
+                                    int(br.get("speaker_locked") or 0),
+                                ),
+                            )
+                            new_rid = orig_id
+                        else:
+                            rcur = conn.execute(
+                                """
+                                INSERT INTO subtitles (
+                                    up_name, bvid, page, pub_date, start_sec, end_sec,
+                                    content, content_fts, scene_type, is_visible, source,
+                                    speaker_label, speaker_name, speaker_sim,
+                                    content_locked, speaker_locked
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    str(br["up_name"]),
+                                    str(br["bvid"]),
+                                    int(br["page"]),
+                                    str(br["pub_date"]),
+                                    float(br["start_sec"]),
+                                    float(br["end_sec"]),
+                                    content_str,
+                                    fts_str,
+                                    str(br.get("scene_type") or "unknown"),
+                                    int(br.get("is_visible") if br.get("is_visible") is not None else 1),
+                                    str(br.get("source") or "qwen3_asr"),
+                                    str(br.get("speaker_label") or "unknown"),
+                                    str(br.get("speaker_name") or ""),
+                                    br.get("speaker_sim"),
+                                    int(br.get("content_locked") or 0),
+                                    int(br.get("speaker_locked") or 0),
+                                ),
+                            )
+                            new_rid = int(rcur.lastrowid)
+                        rrow = conn.execute(
+                            """
+                            SELECT id, up_name, bvid, page, pub_date, start_sec, end_sec,
+                                   content, speaker_label, speaker_name, speaker_sim,
+                                   content_locked, speaker_locked
+                              FROM subtitles
+                             WHERE id = ?
+                            """,
+                            (new_rid,),
+                        ).fetchone()
+                        restored_rows.append(dict(rrow))
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError("回滚后的原始字幕与现有同时间点字幕冲突，无法自动回滚") from exc
+
+                bvid_s = str(ev["bvid"])
+                page_i = int(ev["page"])
+                new_cur = conn.execute(
+                    """
+                    INSERT INTO subtitle_edits (
+                        subtitle_id, bvid, page, start_sec, end_sec, edit_type,
+                        old_content, new_content,
+                        old_speaker_label, old_speaker_name,
+                        new_speaker_label, new_speaker_name, note
+                    ) VALUES (?, ?, ?, ?, ?, 'revert', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(restored_rows[0]["id"]) if restored_rows else int(ev["subtitle_id"]),
+                        bvid_s,
+                        page_i,
+                        float(ev["start_sec"]),
+                        float(ev["end_sec"]),
+                        str(ev["new_content"]),
+                        str(ev["old_content"]),
+                        str(ev["new_speaker_label"] or "unknown"),
+                        str(ev["new_speaker_name"] or ""),
+                        str(ev["old_speaker_label"] or "unknown"),
+                        str(ev["old_speaker_name"] or ""),
+                        f"回滚校对记录 #{edit_id}",
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE videos
+                       SET line_count = (SELECT COUNT(*) FROM subtitles WHERE bvid = ? AND page = ?),
+                           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE bvid = ? AND page = ?
+                    """,
+                    (bvid_s, page_i, bvid_s, page_i),
+                )
+                return {
+                    "status": "ok",
+                    "reverted_edit_id": int(edit_id),
+                    "new_edit_id": int(new_cur.lastrowid),
+                    "restored_count": len(restored_rows),
+                    "subtitle": restored_rows[0] if restored_rows else None,
+                    "subtitles": restored_rows,
+                }
+
             sid = int(ev["subtitle_id"])
             cur_sub = conn.execute(
                 """
@@ -892,8 +1269,6 @@ class CorpusDB:
             ).fetchone()
             if not cur_sub:
                 raise KeyError(f"对应字幕已不存在: subtitle_id={sid}")
-
-            ev_type = str(ev["edit_type"])
             target_content = str(cur_sub["content"])
             target_content_locked = int(cur_sub["content_locked"] or 0)
             target_label = str(cur_sub["speaker_label"] or "unknown")

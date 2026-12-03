@@ -1798,3 +1798,226 @@ def test_manual_edit_candidate_extraction_consensus_ignore_and_revert(tmp_path: 
     )
     assert r_unign.status_code == 200
     assert client.get("/api/v1/admin/rules/candidates").json()["candidate_count"] == 1
+
+
+def test_admin_resegment_merge_split_delete_revert_and_guards(tmp_path: Path) -> None:
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+
+    db_file = tmp_path / "reseg.db"
+    db = CorpusDB(db_file)
+    db.init_db()
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1RESEG00001",
+            page=1,
+            up_name="沐霂",
+            pub_date="2026-12-03",
+            subtitle_status="ok",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RESEG00001",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=10.0,
+                end_sec=12.0,
+                content="今天晚上咱们",
+                speaker_label="host",
+                speaker_name="沐霂",
+            ),
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RESEG00001",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=12.0,
+                end_sec=14.5,
+                content="一起去打麻将吧",
+                speaker_label="host",
+                speaker_name="沐霂",
+            ),
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RESEG00001",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=20.0,
+                end_sec=26.0,
+                content="视频台词他直接跑了 哈哈哈哈太好笑了",
+                speaker_label="mixed",
+                speaker_name="沐霂",
+            ),
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RESEG00001",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=30.0,
+                end_sec=31.0,
+                content="幻觉乱码废句测试",
+                speaker_label="external",
+                speaker_name="",
+            ),
+        ],
+    )
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1RESEG00002",
+            page=1,
+            up_name="沐霂",
+            pub_date="2026-12-03",
+            subtitle_status="ok",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1RESEG00002",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=1.0,
+                end_sec=2.0,
+                content="另一场字幕",
+            )
+        ],
+    )
+
+    with db.session() as conn:
+        ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT id FROM subtitles WHERE bvid = 'BV1RESEG00001' ORDER BY start_sec ASC"
+            ).fetchall()
+        ]
+        other_id = int(
+            conn.execute("SELECT id FROM subtitles WHERE bvid = 'BV1RESEG00002'").fetchone()[0]
+        )
+
+    # 1. 公网只读模式屏蔽重分句接口
+    pub_client = TestClient(create_app(db_path=db_file, enable_admin=False))
+    assert (
+        pub_client.post(
+            "/api/v1/admin/subtitles/resegment",
+            json={"subtitle_ids": [ids[0]], "segments": []},
+        ).status_code
+        == 404
+    )
+
+    client = TestClient(create_app(db_path=db_file, enable_admin=True))
+    svc = SearchService(db)
+
+    # 2. 安全校验：拒绝不连续选区、跨场次选区、非法时间戳
+    r_non_contig = client.post(
+        "/api/v1/admin/subtitles/resegment",
+        json={
+            "subtitle_ids": [ids[0], ids[2]],
+            "segments": [{"start_sec": 10.0, "end_sec": 26.0, "content": "跨段合并"}],
+        },
+    )
+    assert r_non_contig.status_code == 400
+    r_cross = client.post(
+        "/api/v1/admin/subtitles/resegment",
+        json={
+            "subtitle_ids": [ids[0], other_id],
+            "segments": [{"start_sec": 1.0, "end_sec": 12.0, "content": "跨BV合并"}],
+        },
+    )
+    assert r_cross.status_code == 400
+    r_bad_ts = client.post(
+        "/api/v1/admin/subtitles/resegment",
+        json={
+            "subtitle_ids": [ids[0]],
+            "segments": [{"start_sec": 15.0, "end_sec": 10.0, "content": "倒置时间"}],
+        },
+    )
+    assert r_bad_ts.status_code == 400
+
+    # 3. 合并相邻两句 -> 跨行词组立刻可搜 + line_count 减少 + 一键回滚恢复两句
+    r_merge = client.post(
+        "/api/v1/admin/subtitles/resegment",
+        json={
+            "subtitle_ids": [ids[0], ids[1]],
+            "segments": [
+                {
+                    "start_sec": 10.0,
+                    "end_sec": 14.5,
+                    "content": "今天晚上咱们一起去打麻将吧",
+                    "speaker_label": "host",
+                    "speaker_name": "沐霂",
+                    "lock_speaker": True,
+                }
+            ],
+            "note": "合并碎句",
+        },
+    )
+    assert r_merge.status_code == 200
+    mdata = r_merge.json()
+    assert mdata["edit_type"] == "resegment"
+    assert mdata["deleted_count"] == 2
+    assert mdata["inserted_count"] == 1
+    assert mdata["segments"][0]["content_locked"] == 1
+    assert mdata["segments"][0]["speaker_locked"] == 1
+    assert db.get_video("BV1RESEG00001", 1)["line_count"] == 3
+    assert svc.search(SearchQuery(q="咱们一起去打麻将", fuzzy=False))["pagination"]["total"] == 1
+
+    r_rev_merge = client.post(f"/api/v1/admin/edits/{mdata['edit_id']}/revert")
+    assert r_rev_merge.status_code == 200
+    assert r_rev_merge.json()["restored_count"] == 2
+    assert db.get_video("BV1RESEG00001", 1)["line_count"] == 4
+    assert svc.search(SearchQuery(q="咱们一起去打麻将", fuzzy=False))["pagination"]["total"] == 0
+
+    # 4. 拆分一条混音长句为 external + host -> 分别按来源可搜 + 一键回滚恢复单句
+    r_split = client.post(
+        "/api/v1/admin/subtitles/resegment",
+        json={
+            "subtitle_ids": [ids[2]],
+            "segments": [
+                {
+                    "start_sec": 20.0,
+                    "end_sec": 23.0,
+                    "content": "视频台词他直接跑了",
+                    "speaker_label": "external",
+                    "speaker_name": "",
+                    "lock_speaker": True,
+                },
+                {
+                    "start_sec": 23.0,
+                    "end_sec": 26.0,
+                    "content": "哈哈哈哈太好笑了",
+                    "speaker_label": "host",
+                    "speaker_name": "沐霂",
+                    "lock_speaker": True,
+                },
+            ],
+            "note": "拆分混音句",
+        },
+    )
+    assert r_split.status_code == 200
+    sdata = r_split.json()
+    assert sdata["inserted_count"] == 2
+    assert db.get_video("BV1RESEG00001", 1)["line_count"] == 5
+    assert svc.search(SearchQuery(q="太好笑了", speaker_source="host", fuzzy=False))["pagination"]["total"] == 1
+    assert svc.search(SearchQuery(q="直接跑了", speaker_source="external", fuzzy=False))["pagination"]["total"] == 1
+
+    r_rev_split = client.post(f"/api/v1/admin/edits/{sdata['edit_id']}/revert")
+    assert r_rev_split.status_code == 200
+    assert r_rev_split.json()["restored_count"] == 1
+    assert db.get_video("BV1RESEG00001", 1)["line_count"] == 4
+
+    # 5. 删除幻觉废句 -> 检索消失 + 审计记录按 edit_type=delete 可查 + 一键回滚无损恢复
+    r_del = client.post(
+        "/api/v1/admin/subtitles/resegment",
+        json={"subtitle_ids": [ids[3]], "segments": [], "note": "删除幻觉废句"},
+    )
+    assert r_del.status_code == 200
+    ddata = r_del.json()
+    assert ddata["edit_type"] == "delete"
+    assert db.get_video("BV1RESEG00001", 1)["line_count"] == 3
+    assert svc.search(SearchQuery(q="幻觉乱码废句测试", fuzzy=False))["pagination"]["total"] == 0
+    assert client.get("/api/v1/admin/edits", params={"edit_type": "delete"}).json()["total"] == 1
+
+    r_rev_del = client.post(f"/api/v1/admin/edits/{ddata['edit_id']}/revert")
+    assert r_rev_del.status_code == 200
+    assert r_rev_del.json()["restored_count"] == 1
+    assert db.get_video("BV1RESEG00001", 1)["line_count"] == 4
+    assert svc.search(SearchQuery(q="幻觉乱码废句测试", fuzzy=False))["pagination"]["total"] == 1

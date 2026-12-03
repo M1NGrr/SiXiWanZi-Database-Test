@@ -113,6 +113,32 @@ class BatchSpeakerEditRequest(BaseModel):
     note: str = Field(default="", max_length=300, description="可选批量校对备注")
 
 
+class ResegmentLineItem(BaseModel):
+    start_sec: float = Field(..., ge=0.0, description="新字幕起始秒数")
+    end_sec: float = Field(..., ge=0.0, description="新字幕结束秒数")
+    content: str = Field(..., min_length=1, max_length=1000, description="新字幕正文")
+    speaker_label: str = Field(
+        default="unknown",
+        pattern="^(unknown|host|mixed|external)$",
+        description="声音来源标签：host | mixed | external | unknown",
+    )
+    speaker_name: Optional[str] = Field(
+        default=None, description="归属成员名（external/unknown 自动清空）"
+    )
+    lock_speaker: bool = Field(
+        default=True, description="是否同步锁定该句声音来源（speaker_locked=1）"
+    )
+
+
+class ResegmentRequest(BaseModel):
+    subtitle_ids: List[int] = Field(..., min_length=1, description="同分 P 内连续相邻的原字幕 ID 列表")
+    segments: List[ResegmentLineItem] = Field(
+        default_factory=list,
+        description="重分后的新字幕列表（传空数组 [] 表示删除所选废句）",
+    )
+    note: str = Field(default="", max_length=300, description="可选校对备注")
+
+
 class LiteralRuleRequest(BaseModel):
     wrong_term: str = Field(..., min_length=1, max_length=60, description="ASR 高频误识别错词")
     right_term: str = Field(..., min_length=1, max_length=60, description="规范目标词")
@@ -468,6 +494,29 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @router.post(
+        "/subtitles/resegment",
+        summary="选区重分句（支持合并、拆分、移字改界、微调时间戳、同步改声纹与删除废句，可一键回滚）",
+    )
+    def resegment_subtitles_endpoint(body: ResegmentRequest) -> Dict[str, Any]:
+        try:
+            res = db.resegment_subtitles(
+                body.subtitle_ids,
+                [seg.model_dump() for seg in body.segments],
+                note=body.note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        for seg in res.get("segments") or []:
+            st = float(seg["start_sec"])
+            ed = float(seg["end_sec"])
+            seg["start_hms"] = format_sec_hms(st)
+            seg["end_hms"] = format_sec_hms(ed)
+            seg["jump_url"] = build_bilibili_jump_url(str(seg["bvid"]), int(seg["page"]), st)
+        return res
+
     @router.get("/review/candidates", summary="获取集中校对队列（声纹灰色边界 / 混音 / 高分无关音轨 / 场次时间轴）")
     def list_review_candidates(
         mode: str = Query(
@@ -515,7 +564,9 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
     def list_edits(
         bvid: Optional[str] = Query(default=None),
         subtitle_id: Optional[int] = Query(default=None),
-        edit_type: Optional[str] = Query(default=None, pattern="^(text|speaker|both|revert)$"),
+        edit_type: Optional[str] = Query(
+            default=None, pattern="^(text|speaker|both|resegment|delete|revert)$"
+        ),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> Dict[str, Any]:

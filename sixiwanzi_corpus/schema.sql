@@ -152,3 +152,14 @@ CREATE INDEX IF NOT EXISTS idx_subtitle_edits_sub_id
 
 CREATE INDEX IF NOT EXISTS idx_subtitle_edits_bvid
     ON subtitle_edits (bvid, page, id DESC);
+
+
+-- 6. 选区重分句 / 删除的完整前后快照（支持合并/拆分/移字/删句一键无损回滚）
+CREATE TABLE IF NOT EXISTS subtitle_resegment_snapshots (
+    edit_id     INTEGER PRIMARY KEY,
+    bvid        TEXT    NOT NULL,
+    page        INTEGER NOT NULL DEFAULT 1,
+    before_json TEXT    NOT NULL,
+    after_json  TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);

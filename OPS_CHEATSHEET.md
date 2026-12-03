@@ -1,7 +1,7 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `6634066`+（2026-12-04）  
+> **最后核对基线**：`main` @ `6d8f1cf`+（2026-12-04）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
@@ -311,6 +311,7 @@ Stop-Process -Id <PID> -Force
   - 公开检索页：`http://127.0.0.1:8000/`
   - 本地后台人工校对与运维台：`http://127.0.0.1:8000/admin`（等价路由 `/debug`、`/ui`；云端公网模式已彻底禁用）
   - 在 `/admin` 修改字幕后自动标记 `content_locked=1`（防止后续转录与批量纠错覆盖）；修正说话人后自动标记 `speaker_locked=1`（可直接喂给 `scripts/calibrate_voiceprint.py` 自动校准声纹阈值）。
+  - 在 `/admin` 检索卡片、上下文抽屉或集中校对台支持「**选区重分句 / 合并拆分 / 删除废句**」（接口：`POST /api/v1/admin/subtitles/resegment`）：可将连续相邻的 1~N 条字幕在统一弹窗内按行合并、拆分、移字改界、微调时间戳并同步校正每句声纹；完整前后快照记录于 `subtitle_resegment_snapshots`，可在「校对历史与回滚」中一键无损恢复。
   - 在 `/admin`「错词表管理」页可直接**查看、筛选、预览命中、新建、编辑、删除** `config/correction_rules.json` 中的全部自动替换规则（Tier 1 / Tier 2 正则边界、成员/日期约束）与 Tier 3 同音模糊搜索词组，并支持单规则/全库清洗（接口：`/api/v1/admin/rules`、`/rules/replace/*`、`/rules/fuzzy/*`、`/rules/normalize`）。
   - 同页内置「**从人工校对提炼的候选错词**」候选池：自动 diff 扫描 `subtitle_edits` 有效改字记录（默认改过 ≥ 1 次即可进候选、默认折叠单字改动并带一键扩词建议），支持预览全库待修命中、一键转入规则编辑器/模糊搜索词组或忽略（接口：`/api/v1/admin/rules/candidates`、`/rules/candidates/ignore`、`/rules/candidates/unignore`）。
 
