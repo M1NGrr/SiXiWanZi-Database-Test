@@ -22,7 +22,8 @@ param(
     [string]$Action = "status",
     [string]$Time = "21:00",
     [int]$Limit = 10,
-    [string]$TaskName = "SiXiWanZi-AutoSync"
+    [string]$TaskName = "SiXiWanZi-AutoSync",
+    [switch]$SkipCloudSync
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +51,9 @@ if ($Action -eq "install") {
     }
 
     $argStr = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$AutoScript`" -Limit $Limit"
+    if ($SkipCloudSync) {
+        $argStr += " -SkipCloudSync"
+    }
     $taskAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argStr -WorkingDirectory $Root
     $taskTrigger = New-ScheduledTaskTrigger -Daily -At $triggerTime
     # 使用当前登录用户交互会话，保证 Windows 桌面 Toast 通知正常弹出，且无需管理员权限
@@ -72,7 +76,7 @@ if ($Action -eq "install") {
 
     Write-Host "[OK] 定时同步任务已安装: $TaskName" -ForegroundColor Green
     Write-Host "     触发时间: 每天 $Time（本地时区 / UTC+8），关机错过则下次开机自动补跑" -ForegroundColor White
-    Write-Host "     运行方式: 隐藏命令行窗口 + Windows 右下角桌面通知 + 隔离缓存库" -ForegroundColor White
+    Write-Host "     运行方式: 隐藏命令行窗口 + Windows 右下角桌面通知 + 隔离缓存库 + 自动云端热同步（若已配置 .cloud_sync.env）" -ForegroundColor White
     Write-Host "     临时暂停: powershell -ExecutionPolicy Bypass -File scripts\pause_auto_sync.ps1" -ForegroundColor Gray
     exit 0
 }
@@ -110,6 +114,26 @@ if ($null -eq $task) {
     Write-Host ("  上次运行    : {0}" -f $info.LastRunTime)
     Write-Host ("  上次退出码  : {0}" -f $info.LastTaskResult)
     Write-Host ("  错过补跑    : {0}" -f $task.Settings.StartWhenAvailable)
+}
+
+Write-Host "`n=== 云端自动热同步状态 (.cloud_sync.env) ===" -ForegroundColor Cyan
+$CloudEnvFile = Join-Path $Root ".cloud_sync.env"
+if (Test-Path $CloudEnvFile) {
+    $cloudConf = @{}
+    Get-Content $CloudEnvFile -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_ -match '^\s*([^#=]+?)\s*=\s*(.*)\s*$') {
+            $cloudConf[$matches[1].Trim()] = $matches[2].Trim()
+        }
+    }
+    if ($cloudConf["CLOUD_HOST"]) {
+        Write-Host ("  自动热同步  : 已启用（每次定时同步收尾自动执行 sync_to_cloud.ps1 -SyncOnly）") -ForegroundColor Green
+        Write-Host ("  目标服务器  : {0} ({1})" -f $cloudConf["CLOUD_HOST"], $cloudConf["CLOUD_APP_DIR"])
+        Write-Host ("  公开访问址  : {0}" -f $cloudConf["PUBLIC_URL"])
+    } else {
+        Write-Host "  自动热同步  : 未启用（.cloud_sync.env 缺少 CLOUD_HOST）" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  自动热同步  : 未启用（未找到 .cloud_sync.env，仅执行本地主库同步）" -ForegroundColor Yellow
 }
 
 Write-Host "`n=== 隔离缓存库队列状态 ($CacheDbPath) ===" -ForegroundColor Cyan

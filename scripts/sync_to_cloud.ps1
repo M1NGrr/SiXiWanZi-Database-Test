@@ -2,7 +2,8 @@
     [int]$Limit = 10,
     [switch]$SkipIngest,
     [switch]$SkipAsr,
-    [switch]$SyncOnly
+    [switch]$SyncOnly,
+    [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +40,9 @@ if (Test-Path $ConfFile) {
 }
 
 if (-not $Conf["CLOUD_HOST"]) {
+    if ($NonInteractive) {
+        throw "非交互模式下未检测到 .cloud_sync.env 中的 CLOUD_HOST 配置。"
+    }
     Write-Host "========================================================" -ForegroundColor Cyan
     Write-Host " 首次运行增量同步配置（配置将保存在本地 .cloud_sync.env）" -ForegroundColor Cyan
     Write-Host "========================================================" -ForegroundColor Cyan
@@ -119,8 +123,13 @@ $ManifestFile = Join-Path $Root "data\tmp_asr\remote_manifest.json"
 $DeltaFile    = Join-Path $Root "data\tmp_asr\sixiwanzi_delta.json.gz"
 Remove-Item -Force -ErrorAction SilentlyContinue $ManifestFile, $DeltaFile
 
-# 先确保云端代码已包含最新增量同步命令，再拉取清单
-$RemoteManifestJson = & ssh $CloudHost "cd $CloudAppDir && git pull --ff-only -q && .venv/bin/python run.py sync-manifest"
+$SshArgs = @()
+if ($NonInteractive) {
+    $SshArgs = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30")
+}
+
+# 先尽力拉取最新脚本（若 GitHub 偶发波动不阻断已有 sync-manifest 差量同步），再导出清单
+$RemoteManifestJson = & ssh @SshArgs $CloudHost "cd $CloudAppDir && (git pull --ff-only -q >/dev/null 2>&1 || true) && .venv/bin/python run.py sync-manifest"
 if ($LASTEXITCODE -ne 0) {
     throw "SSH 拉取云端清单失败，请检查网络连接或服务器密码/密钥。"
 }
@@ -137,16 +146,23 @@ Write-Host ("    本地分P: {0} | 云端分P: {1} | 需同步分P: {2}（新增
 if ([int]$ExportInfo.parts_changed -eq 0) {
     Remove-Item -Force -ErrorAction SilentlyContinue $ManifestFile, $DeltaFile
     Write-Host "`n[OK] 云端数据库已与本地 100% 一致，无需上传任何数据！" -ForegroundColor Green
+    $summaryJson = @{
+        status             = "up_to_date"
+        parts_applied      = 0
+        subtitles_inserted = 0
+        delta_size_kb      = 0
+    } | ConvertTo-Json -Compress
+    Write-Output "[CLOUD_SYNC_JSON] $summaryJson"
     exit 0
 }
 
-# ── 第 3 步：秒传小补丁到香港服务器并 WAL 热写入（零停服） ──
+# ── 第 3 步：秒传小补丁到云端服务器并 WAL 热写入（零停服） ──
 Write-Host "`n    正在上传增量补丁 ($($ExportInfo.delta_size_kb) KB) 到 $CloudHost ..." -ForegroundColor Cyan
-& scp $DeltaFile "${CloudHost}:/tmp/sixiwanzi_delta.json.gz"
+& scp @SshArgs $DeltaFile "${CloudHost}:/tmp/sixiwanzi_delta.json.gz"
 if ($LASTEXITCODE -ne 0) { throw "SCP 上传补丁失败。" }
 
 Write-Host "    正在云端热合并入库并增量更新 FTS5 索引（不中断公网访问）..." -ForegroundColor Cyan
-$ApplyOut = & ssh $CloudHost "cd $CloudAppDir && .venv/bin/python run.py apply-delta /tmp/sixiwanzi_delta.json.gz && rm -f /tmp/sixiwanzi_delta.json.gz"
+$ApplyOut = & ssh @SshArgs $CloudHost "cd $CloudAppDir && .venv/bin/python run.py apply-delta /tmp/sixiwanzi_delta.json.gz && rm -f /tmp/sixiwanzi_delta.json.gz"
 if ($LASTEXITCODE -ne 0) { throw "云端合并补丁失败。" }
 $ApplyInfo = ($ApplyOut -join "`n") | ConvertFrom-Json
 
@@ -168,3 +184,10 @@ try {
     Write-Host " 云端库统计已更新：$($ApplyInfo.live_stats | ConvertTo-Json -Compress)" -ForegroundColor White
 }
 Write-Host "========================================================" -ForegroundColor Green
+$summaryJson = @{
+    status             = "synced"
+    parts_applied      = [int]$ApplyInfo.parts_applied
+    subtitles_inserted = [int]$ApplyInfo.subtitles_inserted
+    delta_size_kb      = [double]$ExportInfo.delta_size_kb
+} | ConvertTo-Json -Compress
+Write-Output "[CLOUD_SYNC_JSON] $summaryJson"

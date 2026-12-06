@@ -1,12 +1,14 @@
 ﻿<#
 .SYNOPSIS
-  四禧丸子直播语料库 · 两段式定时自动同步（隔离缓存库 + 临时暂停 + Windows 桌面提醒）
+  四禧丸子直播语料库 · 定时自动同步（隔离缓存库 + 临时暂停 + 桌面提醒 + 云端差量热同步）
 .DESCRIPTION
   1. 阶段 1（零 GPU）：比对主库与缓存库，仅将新录播分 P（含同 BV 追加分 P）登记到隔离缓存库 data\incremental_cache.db；
-     若无新任务且缓存库无积压，安静退出（不占 GPU、不弹通知）。
+     若无新任务且缓存库无积压，顺手做秒级零 GPU 云端差量检查（同步当天 /debug 人工校对或手动补录）；若云端也已一致则静默退出（不占 GPU、不弹通知）。
   2. 阶段 2（有任务才占 GPU）：弹出「正在占用 GPU」通知，在缓存库内依次完成 Qwen3-ASR-1.7B 转录 ->
-     5-Prototype 声纹打分 -> v1.3 词表纠错，最后严格按门禁原子合入主库 data\sixiwanzi_subtitles.db。
-  3. 临时暂停：运行 scripts\pause_auto_sync.ps1 后，当前分 P 落库到缓存库即优雅退出并自动清理暂停标记，
+     5-Prototype 声纹打分 -> v1.3 词表纠错。
+  3. 阶段 3（原子合入）：严格按门禁原子合入主库 data\sixiwanzi_subtitles.db。
+  4. 阶段 4（云端热同步，自动按 .cloud_sync.env 启用，可传 -SkipCloudSync 跳过）：调用 scripts\sync_to_cloud.ps1 -SyncOnly -NonInteractive 将主库新增/改动分 P 零停服热同步至云主机。
+  5. 临时暂停：运行 scripts\pause_auto_sync.ps1 后，当前分 P 落库到缓存库即优雅退出并自动清理暂停标记，
      无需手动恢复，未完成分 P 自动合并到下一次同步继续处理。
 #>
 param(
@@ -14,7 +16,8 @@ param(
     [string]$CacheDb = "",
     [switch]$NotifyTest,
     [switch]$DryRun,
-    [switch]$NoNotify
+    [switch]$NoNotify,
+    [switch]$SkipCloudSync
 )
 
 $ErrorActionPreference = "Continue"
@@ -31,6 +34,8 @@ $LogFile = Join-Path $LogDir "auto_sync.log"
 $CacheDbPath = if ($CacheDb) { $CacheDb } else { Join-Path $Root "data\incremental_cache.db" }
 $MainPy = Join-Path $Root ".venv\Scripts\python.exe"
 $QwenPy = Join-Path $Root ".venv-qwen-asr\Scripts\python.exe"
+$SyncCloudScript = Join-Path $Root "scripts\sync_to_cloud.ps1"
+$CloudEnvFile = Join-Path $Root ".cloud_sync.env"
 
 $PauseAuto = Join-Path $LogDir "PAUSE_AUTO_SYNC"
 $PauseQwen = Join-Path $LogDir "PAUSE_QWEN3"
@@ -111,6 +116,67 @@ function Get-CacheStats {
     return (($raw -join "`n") | ConvertFrom-Json)
 }
 
+function Get-CloudHostConfigured {
+    if (-not (Test-Path $CloudEnvFile)) { return "" }
+    $hostVal = ""
+    Get-Content $CloudEnvFile -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_ -match '^\s*CLOUD_HOST\s*=\s*(.*)\s*$') {
+            $hostVal = $matches[1].Trim()
+        }
+    }
+    return $hostVal
+}
+
+function Invoke-CloudDeltaSync {
+    if ($SkipCloudSync) {
+        Write-Log "[CLOUD] 已按参数 -SkipCloudSync 跳过云端热同步。"
+        return @{ status = "skipped"; parts_applied = 0; subtitles_inserted = 0; delta_size_kb = 0; error = "" }
+    }
+    $cloudHost = Get-CloudHostConfigured
+    if (-not $cloudHost) {
+        Write-Log "[CLOUD] 未检测到 .cloud_sync.env 中的 CLOUD_HOST，跳过云端热同步。"
+        return @{ status = "skipped"; parts_applied = 0; subtitles_inserted = 0; delta_size_kb = 0; error = "" }
+    }
+    if (-not (Test-Path $SyncCloudScript)) {
+        Write-Log "[WARN] 未找到云同步脚本: $SyncCloudScript"
+        return @{ status = "failed"; parts_applied = 0; subtitles_inserted = 0; delta_size_kb = 0; error = "未找到 sync_to_cloud.ps1" }
+    }
+
+    Write-Log "==> [4] 执行云端差量热同步 (target=$cloudHost)..."
+    $cloudOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $SyncCloudScript -SyncOnly -NonInteractive 2>&1 | Out-String
+    $cloudExit = $LASTEXITCODE
+    if ($cloudOut -and $cloudOut.Trim()) {
+        try {
+            [System.IO.File]::AppendAllText($LogFile, $cloudOut.TrimEnd() + "`n", [System.Text.UTF8Encoding]::new($false))
+        } catch {}
+    }
+
+    if ($cloudExit -ne 0) {
+        Write-Log "[WARN] 云端差量热同步失败 (exit=$cloudExit)，本地主库未受影响，可稍后手动补跑 scripts\sync_to_cloud.ps1 -SyncOnly。"
+        return @{ status = "failed"; parts_applied = 0; subtitles_inserted = 0; delta_size_kb = 0; error = "exit=$cloudExit" }
+    }
+
+    $parsed = $null
+    foreach ($line in ($cloudOut -split "`r?`n")) {
+        if ($line -match '^\[CLOUD_SYNC_JSON\]\s*(\{.*\})\s*$') {
+            try {
+                $parsed = $matches[1] | ConvertFrom-Json
+            } catch {}
+        }
+    }
+    if ($null -ne $parsed) {
+        $st = [string]$parsed.status
+        $pa = [int]$parsed.parts_applied
+        $si = [int]$parsed.subtitles_inserted
+        $kb = [double]$parsed.delta_size_kb
+        Write-Log ("[CLOUD] 云端热同步完成: status={0}, parts={1}, subtitles={2}, delta_kb={3}" -f $st, $pa, $si, $kb)
+        return @{ status = $st; parts_applied = $pa; subtitles_inserted = $si; delta_size_kb = $kb; error = "" }
+    }
+
+    Write-Log "[CLOUD] 云端热同步已退出(0)，但未解析到摘要 JSON，按成功处理。"
+    return @{ status = "up_to_date"; parts_applied = 0; subtitles_inserted = 0; delta_size_kb = 0; error = "" }
+}
+
 if ($NotifyTest) {
     Send-ToastNotification "四禧丸子语料库 · 通知测试" "桌面提醒工作正常：开始占用 GPU、临时暂停、完成与失败均会在此提醒。"
     Write-Output "[OK] 已发送测试通知，请查看 Windows 右下角通知中心。"
@@ -186,9 +252,22 @@ try {
         exit 1
     }
 
-    # 没有任何新录播或积压任务：静默退出（不占 GPU、不发通知）
+    # 没有任何新录播或积压任务：顺手检查云端是否滞后（如当天在 /debug 人工校对或手动补录）
     if ((-not $queue.has_gpu_work) -and (-not $queue.has_commit_work)) {
-        Write-Log "[OK] 未发现新回放或待处理任务，静默退出（零 GPU、零通知）。"
+        $cloudIdle = Invoke-CloudDeltaSync
+        if ($cloudIdle.status -eq "synced") {
+            $idleMsg = "本地无新回放，已将主库最新改动热同步上云（+$($cloudIdle.parts_applied) 分 P / +$($cloudIdle.subtitles_inserted) 条字幕）。"
+            Write-Log "[OK] $idleMsg"
+            Send-ToastNotification "四禧丸子语料库 · 云端热同步完成" $idleMsg
+            exit 0
+        }
+        if ($cloudIdle.status -eq "failed") {
+            $idleErr = "本地无新回放，但云端差量热同步失败，可稍后手动运行 scripts\sync_to_cloud.ps1 -SyncOnly。日志: data\tmp_asr\auto_sync.log"
+            Write-Log "[FAIL] $idleErr"
+            Send-ToastNotification "四禧丸子语料库 · 云端同步异常" $idleErr
+            exit 1
+        }
+        Write-Log "[OK] 未发现新回放或待处理任务，且云端无需同步，静默退出（零 GPU、零通知）。"
         exit 0
     }
 
@@ -302,6 +381,9 @@ try {
         }
     }
 
+    # ── 阶段 4：云端差量热同步（仅同步已通过门禁合入主库的改动，零停服） ──
+    $cloudRes = Invoke-CloudDeltaSync
+
     $afterQueue = Get-CacheStats
     $elapsedMin = [math]::Round(((Get-Date) - $wallStart).TotalMinutes, 1)
     $okParts = if ($commitInfo) { [int]$commitInfo.committed_ok_parts } else { 0 }
@@ -310,6 +392,13 @@ try {
     $remAsr = if ($afterQueue) { [int]$afterQueue.pending_asr_parts } else { 0 }
     $remSv = if ($afterQueue) { [int]$afterQueue.pending_sv_parts } else { 0 }
 
+    $cloudSuffix = ""
+    if ($cloudRes.status -eq "synced") {
+        $cloudSuffix = "，已热同步上云（+$($cloudRes.parts_applied) 分 P）"
+    } elseif ($cloudRes.status -eq "up_to_date") {
+        $cloudSuffix = "，云端已与本地一致"
+    }
+
     $failReasons = @()
     if ($stageExit -ne 0) { $failReasons += "回放列表检查异常" }
     if ($qwenExit -ne 0) { $failReasons += "Qwen3 转录存在失败分 P" }
@@ -317,24 +406,27 @@ try {
     if ($normExit -ne 0) { $failReasons += "词表纠错返回异常" }
     if ($commitExit -ne 0) { $failReasons += "原子合入主库失败" }
     if ($remAsr -gt 0 -or $remSv -gt 0) { $failReasons += "缓存库仍有未完成项（待转录=$remAsr，待声纹=$remSv）" }
+    if ($cloudRes.status -eq "failed") { $failReasons += "云端差量热同步失败（可稍后补跑 sync_to_cloud.ps1 -SyncOnly）" }
 
     if ($failReasons.Count -gt 0) {
         $reasonStr = ($failReasons -join "；")
-        $body = "$reasonStr。已完成分 P 已入库（+$okParts 分 P / +$okLines 条），未完成项安全留在缓存库。日志: data\tmp_asr\auto_sync.log"
+        $body = "$reasonStr。已完成分 P 已入库（+$okParts 分 P / +$okLines 条$cloudSuffix），未完成项安全留在缓存库。日志: data\tmp_asr\auto_sync.log"
         Write-Log "[FAIL] $body"
         Send-ToastNotification "四禧丸子语料库 · 自动同步异常（GPU 已释放）" $body
         exit 1
     }
 
     $doneMsg = if ($okParts -gt 0) {
-        "本次原子合入主库 +$okParts 个分 P（+$okLines 条字幕），耗时 $elapsedMin 分钟，GPU 已释放。"
+        "本次原子合入主库 +$okParts 个分 P（+$okLines 条字幕）$cloudSuffix，耗时 $elapsedMin 分钟，GPU 已释放。"
     } elseif ($termParts -gt 0) {
-        "本次同步 $termParts 个无语音/短碎片元信息，耗时 $elapsedMin 分钟，GPU 已释放。"
+        "本次同步 $termParts 个无语音/短碎片元信息$cloudSuffix，耗时 $elapsedMin 分钟，GPU 已释放。"
+    } elseif ($cloudRes.status -eq "synced") {
+        "本次将主库最新改动热同步上云（+$($cloudRes.parts_applied) 分 P / +$($cloudRes.subtitles_inserted) 条字幕），耗时 $elapsedMin 分钟。"
     } else {
-        "同步检查完成，耗时 $elapsedMin 分钟。"
+        "同步检查完成$cloudSuffix，耗时 $elapsedMin 分钟。"
     }
     Write-Log "[OK] $doneMsg"
-    if ($gpuUsed -or $okParts -gt 0) {
+    if ($gpuUsed -or $okParts -gt 0 -or $cloudRes.status -eq "synced") {
         Send-ToastNotification "四禧丸子语料库 · 同步完成（GPU 已释放）" $doneMsg
     }
     exit 0

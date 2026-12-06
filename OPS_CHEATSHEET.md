@@ -1,7 +1,7 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `6d8f1cf`+（2026-12-04）  
+> **最后核对基线**：`main` @ `586b966`+（2026-12-06，已启用云主机自动差量热同步）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
@@ -14,8 +14,8 @@
 
 | 分类 | 模块 / 脚本位置 | 核心作用 | 使用环境 | 是否写主库 | 是否占 GPU |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| **定时增量** | `scripts/manage_auto_sync_task.ps1` | 管理 Windows 定时任务 `SiXiWanZi-AutoSync`（安装 / 改时间 / 查状态 / 立即触发 / 暂停 / 卸载） | PowerShell | 否 | 否 |
-| **定时增量** | `scripts/auto_sync.ps1` | 两段式增量自动同步主脚本（单实例锁 + 隔离缓存库 + 4 类桌面提醒 + 自动清理暂停标记） | 自动切换双环境 | 仅完工分 P 原子合入 | 有新任务时占 GPU |
+| **定时增量** | `scripts/manage_auto_sync_task.ps1` | 管理 Windows 定时任务 `SiXiWanZi-AutoSync`（安装 / 改时间 / 查状态含云同步配置 / 立即触发 / 暂停 / 卸载） | PowerShell | 否 | 否 |
+| **定时增量** | `scripts/auto_sync.ps1` | 四阶段定时自动同步主脚本（单实例锁 + 隔离缓存库 + 桌面提醒 + 自动清理暂停标记 + 阶段 4 云端差量热同步） | 自动切换双环境 | 仅完工分 P 原子合入 | 有新任务时占 GPU |
 | **定时增量** | `scripts/pause_auto_sync.ps1` | 一键临时暂停自动同步（同时写入 `PAUSE_AUTO_SYNC` / `PAUSE_QWEN3` / `PAUSE_SV`，当前分 P 落库即退） | PowerShell | 否 | 释放 GPU |
 | **缓存库** | `sixiwanzi_corpus/incremental_staging.py` | 隔离缓存库引擎（`stage` 发现登记 / `status` 查队列 / `commit` 严格门禁原子合入主库） | `.venv` | 仅 `commit` 原子写入 | 否 |
 | **主动补录** | `sixiwanzi_corpus/manual_backfill.py`（`run.py backfill-video`） | 主动补录单个视频（支持民间录播、按投稿时间插入时间轴，一键转录 + 声纹 + 纠错 + 优化） | `.venv`（内调 Qwen） | 是（直接补入主库） | 是（除非 `--register-only`） |
@@ -26,7 +26,7 @@
 | **纠错规则** | `config/correction_rules.json` + `sixiwanzi_corpus/normalizer.py`（`run.py normalize-corpus`） | v1.3 三层专有名词纠错引擎（FTS5 探针秒级扫描全库、跳过人工锁定行 `content_locked=1`） | `.venv` | 是（`--dry-run` 只读） | 否 |
 | **错词挖掘/巡检** | `scripts/mine_correction_rules.py` | 全库 SQLite 只读同音错词挖掘 + 人工校对历史（`subtitle_edits`）AI 错词巡检打包（`--ai-audit`） | `.venv` | 否（纯只读） | 否 |
 | **统一 CLI** | `sixiwanzi_corpus/cli.py`（`run.py`） | 全功能 CLI 入口（登录、元信息抓取、声纹、纠错、索引优化、检索、可见性、本地 Web/校对台） | `.venv` | 视子命令 | 仅声纹/补录 |
-| **云端同步** | `scripts/sync_to_cloud.ps1` / `scripts/deploy_code_only.ps1` | 本地追新差量热同步上云 / 仅发布代码与公告（当前暂缓使用，预留） | 自动切换 / SSH | 本地+云端 | 可选（`-SyncOnly` 不占） |
+| **云端同步** | `scripts/sync_to_cloud.ps1` / `scripts/deploy_code_only.ps1` | 本地主库差量热同步上云（已接入 `auto_sync.ps1` 阶段 4，支持 `-SyncOnly -NonInteractive`）/ 仅发布代码与公告 | 自动切换 / SSH | 本地+云端 | 可选（`-SyncOnly` 不占） |
 
 ---
 
@@ -35,9 +35,10 @@
 默认已注册 Windows 计划任务 **`SiXiWanZi-AutoSync`**：每晚 **`21:00`（UTC+8）** 隐藏黑框触发，若关机错过则下次开机登录后自动补跑（`StartWhenAvailable = True`）。
 
 ### 执行内容说明
-1. **阶段 1（零 GPU）**：对比主库 `data\sixiwanzi_subtitles.db`（只读）与缓存库 `data\incremental_cache.db`，扫描 4 位成员最新回放列表（自动发现新场次及同 BV 追加的新分 P），仅将缺失分 P 写入缓存库。无新任务且缓存库无积压时**静默退出（不占 GPU、不弹通知）**。
+1. **阶段 1（零 GPU）**：对比主库 `data\sixiwanzi_subtitles.db`（只读）与缓存库 `data\incremental_cache.db`，扫描 4 位成员最新回放列表（自动发现新场次及同 BV 追加的新分 P），仅将缺失分 P 写入缓存库。若无新任务且缓存库无积压，顺手执行秒级零 GPU 云端差量检查（自动补同步当天 `/admin` 人工校对或手动补录）；若云端也已一致则**静默退出（不占 GPU、不弹通知）**。
 2. **阶段 2（占 GPU）**：弹出「正在占用 GPU」桌面通知，在缓存库内依次执行 `Qwen3-ASR-1.7B` 转录 → `5-Prototype CAM++` 声纹打分 → `v1.3` 专有名词纠错。
-3. **阶段 3（原子合入）**：仅将彻底完工（`ok + asr-qwen3-1.7b + line_count>0 + voiceprint_status='done'`）的分 P 原子合入主库并做 `optimize-db`，同时清理缓存库已合入项；未完成/失败项保留在缓存库不污染主库。完成后弹出结果通知。
+3. **阶段 3（原子合入）**：仅将彻底完工（`ok + asr-qwen3-1.7b + line_count>0 + voiceprint_status='done'`）的分 P 原子合入主库并做 `optimize-db`，同时清理缓存库已合入项；未完成/失败项保留在缓存库不污染主库。
+4. **阶段 4（云端差量热同步，零停服）**：当本地存在 `.cloud_sync.env` 且配置了 `CLOUD_HOST`（且未传 `-SkipCloudSync`）时，自动非交互调用 `scripts\sync_to_cloud.ps1 -SyncOnly -NonInteractive`，通过 SSH 免密将本地主库新增或改动的分 P 打包热写入云端只读库（不中断公网访问）。完成后合并汇总结果弹出桌面通知。
 
 ### 常用命令（启动 / 状态 / 暂停 / 维护）
 
@@ -48,10 +49,11 @@ powershell -ExecutionPolicy Bypass -File scripts\manage_auto_sync_task.ps1 -Acti
 # 【立即启动·后台】通过 Windows 计划任务立刻后台跑一次（隐藏黑框 + 桌面通知）
 powershell -ExecutionPolicy Bypass -File scripts\manage_auto_sync_task.ps1 -Action run
 
-# 【立即启动·前台】直接在当前终端执行并实时看输出（支持自定义检查场数 -Limit）
+# 【立即启动·前台】直接在当前终端执行并实时看输出（支持自定义检查场数 -Limit；可加 -SkipCloudSync 仅同步本地）
 powershell -ExecutionPolicy Bypass -File scripts\auto_sync.ps1 -Limit 10
+powershell -ExecutionPolicy Bypass -File scripts\auto_sync.ps1 -Limit 10 -SkipCloudSync
 
-# 【仅干跑检查】只执行阶段 1 扫描并登记到缓存库，不占 GPU、不合入主库
+# 【仅干跑检查】只执行阶段 1 扫描并登记到缓存库，不占 GPU、不合入主库、不同步云端
 powershell -ExecutionPolicy Bypass -File scripts\auto_sync.ps1 -DryRun
 
 # 【测试桌面通知】发送一条测试 Toast 确认右下角通知正常
@@ -63,7 +65,7 @@ powershell -ExecutionPolicy Bypass -File scripts\pause_auto_sync.ps1
 # （等价命令）
 powershell -ExecutionPolicy Bypass -File scripts\manage_auto_sync_task.ps1 -Action pause
 
-# 【修改定时时间 / 重新安装任务】（24 小时制 HH:mm，默认 21:00）
+# 【修改定时时间 / 重新安装任务】（24 小时制 HH:mm，默认 21:00；可选 -SkipCloudSync 关闭自动上云）
 powershell -ExecutionPolicy Bypass -File scripts\manage_auto_sync_task.ps1 -Action install -Time 21:00 -Limit 10
 
 # 【卸载定时任务】停用自动定时同步（不影响本地代码和数据库）
@@ -365,12 +367,19 @@ nvidia-smi
 
 ---
 
-## 八、云端热同步（当前暂缓，后续启用参考）
+## 八、云端热同步与线上代码发布（已启用）
+
+云端运行只读服务 `backend.app:public_app`（`ZJ_ENABLE_ADMIN=0`），连接目标保存在本地未入库的 `.cloud_sync.env`，已通过本地 `ed25519` SSH 密钥免密打通。
+
+- **自动触发**：每晚 `21:00` 的 `scripts\auto_sync.ps1` 在阶段 3 合入本地主库后（以及无新录播时的零 GPU 轻检查中），会自动非交互调用 `scripts\sync_to_cloud.ps1 -SyncOnly -NonInteractive`，将新增转录、手动补录及 `/admin` 人工校对改动差量热同步到云端。
+- **手动触发**：
 
 | 脚本位置 | 用途 | 常用命令 |
 | :--- | :--- | :--- |
-| `scripts/sync_to_cloud.ps1` | 将本地主库新增/改动分 P 差量热同步至云端只读库（零停服；不加 `-SyncOnly` 时会先执行本地追新+转录+声纹+纠错） | `powershell -ExecutionPolicy Bypass -File scripts\sync_to_cloud.ps1 -SyncOnly`（仅同步本地已有增量，不重复抓取转录） |
-| `scripts/deploy_code_only.ps1` | 仅发布最新代码与公告 `config/announcements.json` 并重启云端服务（不动云端数据库） | `powershell -ExecutionPolicy Bypass -File scripts\deploy_code_only.ps1` |
+| `scripts/sync_to_cloud.ps1` | 将本地主库新增/改动分 P 差量热同步至云端只读库（零停服；务必加 `-SyncOnly` 避免走旧主库抓取；`-NonInteractive` 强制 SSH `BatchMode` 防挂起） | `powershell -ExecutionPolicy Bypass -File scripts\sync_to_cloud.ps1 -SyncOnly` |
+| `scripts/deploy_code_only.ps1` | 仅拉取 GitHub `origin/main` 最新代码、覆盖同步公告 `config/announcements.json` 并平滑重启云端服务（不动云端数据库；修改前后端代码需先 `git push`） | `powershell -ExecutionPolicy Bypass -File scripts\deploy_code_only.ps1` |
+| `scripts/auto_sync.ps1`（阶段 4） | 每晚定时同步合入本地主库后自动执行云端热同步；如需仅同步本地可加 `-SkipCloudSync` | `powershell -ExecutionPolicy Bypass -File scripts\auto_sync.ps1 -Limit 10 -SkipCloudSync` |
+| `scripts/deploy_cloud.sh` | 云主机首次初始化部署脚本（配置 2G Swap、Nginx、`sixiwanzi-api` 只读 systemd 服务与 Python 环境，在云主机 root 下执行） | `sudo bash /opt/sixiwanzi/scripts/deploy_cloud.sh` |
 
 ---
 
@@ -380,8 +389,8 @@ nvidia-smi
 
 | 你想执行的操作 | 对应脚本 / 命令 |
 | :--- | :--- |
-| **查定时同步状态和缓存库积压** | `scripts\manage_auto_sync_task.ps1 -Action status` |
-| **立刻后台/前台追新同步一次** | 后台：`manage_auto_sync_task.ps1 -Action run` / 前台：`scripts\auto_sync.ps1 -Limit 10` |
+| **查定时同步状态、云同步配置与缓存库积压** | `scripts\manage_auto_sync_task.ps1 -Action status` |
+| **立刻后台/前台追新同步一次（含自动上云）** | 后台：`manage_auto_sync_task.ps1 -Action run` / 前台：`scripts\auto_sync.ps1 -Limit 10`（加 `-SkipCloudSync` 跳过上云） |
 | **暂停当前自动同步并释放显卡** | `scripts\pause_auto_sync.ps1`（优雅落库即退，无需手动恢复） |
 | **紧急强杀全部本地转录/声纹进程** | `Stop-ScheduledTask "SiXiWanZi-AutoSync"` + 查 PID `Stop-Process -Id <PID> -Force`（见第二节） |
 | **补录单个民间录播 / 非列表视频** | `.\.venv\Scripts\python.exe run.py backfill-video <BV或链接> --up <成员> --note "..."` |
@@ -394,3 +403,6 @@ nvidia-smi
 | **预览并执行全库专有名词纠错** | 先 `run.py normalize-corpus --dry-run`，再 `run.py normalize-corpus` + `run.py optimize-db` |
 | **用人工校对样本校准声纹阈值** | 先 `scripts\calibrate_voiceprint.py`，确认提升后加 `--apply` |
 | **启动本地网页和 `/admin` 人工校对台** | `.\.venv\Scripts\python.exe run.py serve`（`Ctrl+C` 中止） |
+| **手动将本地字幕增量/校对改动热同步到云端** | `powershell -ExecutionPolicy Bypass -File scripts\sync_to_cloud.ps1 -SyncOnly`（每晚 21:00 `auto_sync.ps1` 亦会自动执行） |
+| **将已 push 到 GitHub 的前后端代码/公告发布上云** | `powershell -ExecutionPolicy Bypass -File scripts\deploy_code_only.ps1` |
+| **仅更新线上公告（`config/announcements.json`）** | `powershell -ExecutionPolicy Bypass -File scripts\deploy_code_only.ps1` |
