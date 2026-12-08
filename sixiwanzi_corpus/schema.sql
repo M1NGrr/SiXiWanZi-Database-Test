@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS videos (
     scene_locked      INTEGER NOT NULL DEFAULT 0,        -- 1=人工确认锁定，自动初筛不覆盖
     is_visible        INTEGER NOT NULL DEFAULT 1,        -- 1=可见，0=隐藏/软删除
     voiceprint_status TEXT    NOT NULL DEFAULT 'none',   -- none | done | skipped
+    song_filter_status TEXT   NOT NULL DEFAULT 'none',   -- none | done | skipped
     extra_meta        TEXT    NOT NULL DEFAULT '{}',     -- 扩展字段（JSON：简介摘要、识别到的出场成员等）
     created_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     updated_at        TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),

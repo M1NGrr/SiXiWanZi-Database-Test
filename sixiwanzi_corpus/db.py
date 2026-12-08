@@ -36,6 +36,7 @@ class VideoRecord:
     scene_locked: int = 0
     is_visible: int = 1
     voiceprint_status: str = "none"
+    song_filter_status: str = "none"
     extra_meta: Dict[str, Any] | str = "{}"
 
 
@@ -102,6 +103,10 @@ class CorpusDB:
         if "voiceprint_status" not in video_cols:
             conn.execute(
                 "ALTER TABLE videos ADD COLUMN voiceprint_status TEXT NOT NULL DEFAULT 'none'"
+            )
+        if "song_filter_status" not in video_cols:
+            conn.execute(
+                "ALTER TABLE videos ADD COLUMN song_filter_status TEXT NOT NULL DEFAULT 'none'"
             )
 
         sub_cols = {
@@ -251,13 +256,13 @@ class CorpusDB:
                 title, part_title, pub_date, pub_ts, duration_sec,
                 subtitle_lan, subtitle_status, line_count,
                 scene_type, scene_confidence, scene_reason, scene_locked,
-                is_visible, voiceprint_status, extra_meta
+                is_visible, voiceprint_status, song_filter_status, extra_meta
             ) VALUES (
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
-                ?, ?, ?
+                ?, ?, ?, ?
             )
             ON CONFLICT(bvid, page) DO UPDATE SET
                 cid              = COALESCE(excluded.cid, videos.cid),
@@ -286,6 +291,10 @@ class CorpusDB:
                                         WHEN excluded.voiceprint_status != 'none' THEN excluded.voiceprint_status
                                         ELSE videos.voiceprint_status
                                     END,
+                song_filter_status = CASE
+                                         WHEN excluded.song_filter_status != 'none' THEN excluded.song_filter_status
+                                         ELSE videos.song_filter_status
+                                     END,
                 extra_meta       = CASE WHEN excluded.extra_meta != '{}' THEN excluded.extra_meta ELSE videos.extra_meta END,
                 updated_at       = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
             """,
@@ -310,6 +319,7 @@ class CorpusDB:
                 rec.scene_locked,
                 rec.is_visible,
                 rec.voiceprint_status,
+                rec.song_filter_status,
                 extra_str,
             ),
         )
@@ -570,6 +580,58 @@ class CorpusDB:
                 (status, bvid, int(page)),
             )
             return affected
+
+    def apply_part_song_filter(
+        self,
+        bvid: str,
+        page: int,
+        delete_ids: Sequence[int],
+        *,
+        status: str = "done",
+    ) -> Dict[str, Any]:
+        """单事务物理删除某分 P 命中纯音乐/歌曲的未锁定字幕，更新 line_count 与 song_filter_status."""
+        clean_ids = sorted({int(x) for x in delete_ids if int(x) > 0})
+        deleted = 0
+        with self.session() as conn:
+            self._ensure_schema_migrations(conn)
+            if clean_ids:
+                for off in range(0, len(clean_ids), 400):
+                    chunk = clean_ids[off : off + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"DELETE FROM subtitles WHERE id IN ({ph}) AND bvid = ? AND page = ? AND content_locked = 0",
+                        [*chunk, bvid, int(page)],
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        deleted += int(cur.rowcount)
+
+            remaining = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM subtitles WHERE bvid = ? AND page = ?",
+                    (bvid, int(page)),
+                ).fetchone()[0]
+            )
+            if deleted > 0:
+                conn.execute(
+                    """
+                    UPDATE videos
+                       SET line_count = ?,
+                           song_filter_status = ?,
+                           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE bvid = ? AND page = ?
+                    """,
+                    (remaining, status, bvid, int(page)),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE videos
+                       SET song_filter_status = ?
+                     WHERE bvid = ? AND page = ?
+                    """,
+                    (status, bvid, int(page)),
+                )
+        return {"bvid": bvid, "page": int(page), "deleted": deleted, "remaining": remaining, "status": status}
 
     @staticmethod
     def _normalize_speaker_fields(

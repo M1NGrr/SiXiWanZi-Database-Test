@@ -2026,6 +2026,94 @@ def test_admin_resegment_merge_split_delete_revert_and_guards(tmp_path: Path) ->
     assert svc.search(SearchQuery(q="幻觉乱码废句测试", fuzzy=False))["pagination"]["total"] == 1
 
 
+def test_ast_song_filter_intervals_edge_protection_vad_trim_and_db_clean(tmp_path: Path) -> None:
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+    from sixiwanzi_corpus.song_filter import (
+        detect_music_song_intervals,
+        filter_vad_chunks_by_song_intervals,
+        is_hotword_leak_text,
+        should_filter_subtitle,
+    )
+
+    # 1. 构造 2.5s 步长 AST 概率曲线：
+    #    0~35s 带响 BGM 正常说话（mu=0.79, sp=0.72 -> 不得误判）
+    #    35~85s 唱歌段（mu=0.90, sg=0.12, sp=0.02 -> 精准检测，且首尾各内缩 4.5s）
+    #    85~120s 恢复说话（mu=0.45, sp=0.75 -> 不得误判）
+    timeline = []
+    t = 0.0
+    while t <= 110.0:
+        if 35.0 <= t <= 75.0:
+            timeline.append({"t0": t, "t1": t + 10.0, "sp": 0.02, "sg": 0.12, "mu": 0.90})
+        elif t < 35.0:
+            timeline.append({"t0": t, "t1": t + 10.0, "sp": 0.72, "sg": 0.01, "mu": 0.79})
+        else:
+            timeline.append({"t0": t, "t1": t + 10.0, "sp": 0.75, "sg": 0.00, "mu": 0.45})
+        t += 2.5
+
+    intervals = detect_music_song_intervals(timeline)
+    assert len(intervals) == 1
+    iv = intervals[0]
+    assert iv.kind == "song"
+    # 35.0 + 4.5 = 39.5, 85.0 - 4.5 = 80.5
+    assert iv.start_sec == 39.5
+    assert iv.end_sec == 80.5
+
+    # 2. 边缘保护与人工锁定保护校验
+    # 下播拜拜（36.5~39.8s）仅 0.3s 擦边 -> 完整保留
+    assert should_filter_subtitle(36.5, 39.8, intervals, speaker_label="external", speaker_sim=0.45) is False
+    # 歌曲内部普通歌词（50.0~55.0s）-> 命中剔除
+    assert should_filter_subtitle(50.0, 55.0, intervals, speaker_label="external", speaker_sim=0.35) is True
+    # 歌曲内部但已人工锁定（content_locked=1）-> 严格跳过保护
+    assert should_filter_subtitle(50.0, 55.0, intervals, speaker_label="external", speaker_sim=0.35, content_locked=1) is False
+    # 边缘高置信主播句（78.0~81.5s，重叠 2.5/3.5 = 71% < 85%）-> 高置信 host 保护保留
+    assert should_filter_subtitle(78.0, 81.5, intervals, speaker_label="host", speaker_sim=0.62) is False
+    # 边缘普通 external 句（78.0~81.5s，重叠 71% >= 65%）-> 剔除
+    assert should_filter_subtitle(78.0, 81.5, intervals, speaker_label="external", speaker_sim=0.30) is True
+
+    # 3. 增量转录前 VAD chunk 过滤与边界裁剪校验
+    sr = 16000
+    chunks = [
+        (10.0, 20.0, [0.0] * (10 * sr)),  # 纯说话 -> 原样保留
+        (35.0, 45.0, [0.0] * (10 * sr)),  # 跨越起点 39.5 -> 裁剪保留 35.0~39.5
+        (50.0, 70.0, [0.0] * (20 * sr)),  # 完全在歌曲内 -> 整块跳过
+        (90.0, 100.0, [0.0] * (10 * sr)), # 歌后说话 -> 原样保留
+    ]
+    kept, skipped_sec = filter_vad_chunks_by_song_intervals(chunks, intervals, sr=sr)
+    assert len(kept) == 3
+    assert kept[1][0] == 35.0 and abs(kept[1][1] - 39.5) < 0.05
+    assert skipped_sec >= 25
+
+    # 4. 热词串联泄露检测
+    assert is_hotword_leak_text("虚拟区 SC 电池 弹幕 虚环") is True
+    assert is_hotword_leak_text("今天我们聊聊虚环测试和弹幕互动") is False
+
+    # 5. 数据库单事务物理清理 + content_locked 强保护 + FTS5 同步
+    db_file = tmp_path / "song_clean.db"
+    db = CorpusDB(db_file)
+    db.init_db()
+    db.save_video_and_subtitles(
+        VideoRecord(bvid="BV1SONG000001", page=1, up_name="沐霂", pub_date="2026-12-08", subtitle_status="ok"),
+        [
+            SubtitleRow(up_name="沐霂", bvid="BV1SONG000001", page=1, pub_date="2026-12-08", start_sec=10.0, end_sec=15.0, content="正常杂谈聊天内容"),
+            SubtitleRow(up_name="沐霂", bvid="BV1SONG000001", page=1, pub_date="2026-12-08", start_sec=50.0, end_sec=55.0, content="外语舞曲歌词刷屏"),
+            SubtitleRow(up_name="沐霂", bvid="BV1SONG000001", page=1, pub_date="2026-12-08", start_sec=60.0, end_sec=65.0, content="人工锁定歌词保留"),
+        ],
+    )
+    with db.session() as conn:
+        rows = conn.execute("SELECT id, start_sec FROM subtitles ORDER BY start_sec").fetchall()
+        conn.execute("UPDATE subtitles SET content_locked = 1 WHERE id = ?", (int(rows[2]["id"]),))
+
+    res = db.apply_part_song_filter("BV1SONG000001", 1, [int(rows[1]["id"]), int(rows[2]["id"])], status="done")
+    assert res["deleted"] == 1
+    assert res["remaining"] == 2
+    vid = db.get_video("BV1SONG000001", 1)
+    assert vid["song_filter_status"] == "done"
+    assert vid["line_count"] == 2
+    svc = SearchService(db)
+    assert svc.search(SearchQuery(q="外语舞曲歌词刷屏", fuzzy=False))["pagination"]["total"] == 0
+    assert svc.search(SearchQuery(q="人工锁定歌词保留", fuzzy=False))["pagination"]["total"] == 1
+
+
 def test_manual_backfill_two_layer_dedup_staging_and_resolve(tmp_path: Path) -> None:
     """验证单视频主动补录两层查重 + 独立暂存库隔离 + 拦截后放弃/免重跑转录强行入库与公私隔离."""
     from sixiwanzi_corpus.db import SubtitleRow, VideoRecord

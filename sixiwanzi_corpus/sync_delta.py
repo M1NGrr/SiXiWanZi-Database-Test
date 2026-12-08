@@ -34,6 +34,7 @@ VIDEO_COLS = (
     "scene_locked",
     "is_visible",
     "voiceprint_status",
+    "song_filter_status",
     "extra_meta",
     "created_at",
     "updated_at",
@@ -267,6 +268,8 @@ def apply_delta(
                 v["line_count"] = actual_count
                 if not v.get("voiceprint_status"):
                     v["voiceprint_status"] = "none"
+                if not v.get("song_filter_status"):
+                    v["song_filter_status"] = "none"
                 conn.execute(upsert_sql, [v.get(c) for c in VIDEO_COLS])
                 parts_applied += 1
                 subtitles_inserted += actual_count

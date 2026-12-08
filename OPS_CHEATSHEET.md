@@ -1,12 +1,12 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `add4578`+（2026-12-09，已启用云主机自动差量热同步与单视频主动补录两层查重 + 隔离暂存门禁）  
+> **最后核对基线**：`main` @ `2026-12-09`（已启用云主机自动差量热同步、单视频补录隔离门禁与 AST 纯音乐/歌曲过滤）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
 >   - **主环境 `.venv\Scripts\python.exe`**（Python 3.13 + CUDA 12 `onnxruntime-gpu`）：用于 `run.py` 全部子命令、CAM++ 声纹打分与校准、词表纠错与错词挖掘、隔离缓存库、FastAPI 服务及 `pytest`。
->   - **Qwen3-ASR 隔离环境 `.venv-qwen-asr\Scripts\python.exe`**（Python 3.12 + CUDA 12.8 `torch` + `qwen-asr`）：**仅用于**直接运行 `scripts\qwen3_backfill.py`（运行前必须设置 `$env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"`；通过 `auto_sync.ps1` / `run_qwen3_correction.ps1` / `backfill-video` 调用时会自动设置）。
+>   - **Qwen3-ASR 隔离环境 `.venv-qwen-asr\Scripts\python.exe`**（Python 3.12 + CUDA 12.8 `torch` + `qwen-asr`）：用于直接运行 `scripts\qwen3_backfill.py` 与 `scripts\clean_corpus_songs.py`（运行前必须设置 `$env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"`；通过 `auto_sync.ps1` / `run_qwen3_correction.ps1` / `backfill-video` 调用时会自动设置）。
 
 ---
 
@@ -20,7 +20,8 @@
 | **缓存库** | `sixiwanzi_corpus/incremental_staging.py` | 隔离缓存库引擎（`stage` 发现登记 / `status` 查队列 / `commit` 严格门禁原子合入主库） | `.venv` | 仅 `commit` 原子写入 | 否 |
 | **主动补录** | `sixiwanzi_corpus/manual_backfill.py`（`run.py backfill-video`） | 主动补录单个视频（支持民间录播、两层查重 + 独立暂存库 `data/manual_backfill_staging.db` 隔离转录、声纹、纠错与原子合入） | `.venv`（内调 Qwen） | 通过查重后原子合入 | 是（除非 `--register-only` / `--precheck-only`） |
 | **转录流水线** | `scripts/run_qwen3_correction.ps1` | 主库手动一键转录与收口流水线（Qwen3-ASR → 5-Prototype 声纹 → v1.3 纠错 → FTS5 优化） | 自动切换双环境 | 是 | 是 |
-| **转录引擎** | `scripts/qwen3_backfill.py` + `sixiwanzi_corpus/qwen_segmenter.py` | Qwen3-ASR-1.7B + 向量化 VAD + ForcedAligner-0.6B GPU 转录引擎（支持单场/单分 P 重录、热词裁剪、停顿切句与锁定保护） | `.venv-qwen-asr` | 是 | 是 |
+| **转录引擎** | `scripts/qwen3_backfill.py` + `sixiwanzi_corpus/qwen_segmenter.py` + `sixiwanzi_corpus/song_filter.py` | Qwen3-ASR-1.7B + 向量化 VAD + AST 纯音乐/歌曲段预过滤 + ForcedAligner-0.6B GPU 转录引擎 | `.venv-qwen-asr` | 是 | 是 |
+| **歌曲清洗** | `scripts/clean_corpus_songs.py` | 存量语料库 AST 纯音乐幻觉与歌曲歌词批量物理清洗（支持断点续跑、`PAUSE_SONG` 优雅暂停与 `content_locked=1` 保护） | `.venv-qwen-asr` | 是 | 是 |
 | **声纹打分** | `sixiwanzi_corpus/voiceprint.py`（`run.py score-voiceprints` / `enroll-voiceprint`） | 5-Prototype CAM++ GPU 声纹打分与成员声纹模板提取（读写 `config/voiceprints.json`） | `.venv` | 是 | 是（优先 CUDA） |
 | **声纹校准** | `scripts/calibrate_voiceprint.py` / `scripts/upgrade_voiceprints.py` | 基于人工锁定样本校准成员阈值 / 跨年代 5 原型模板重建与留出集验证 | `.venv` | 只读库（`--apply` 写 JSON） | `upgrade` 用 GPU/CPU |
 | **纠错规则** | `config/correction_rules.json` + `sixiwanzi_corpus/normalizer.py`（`run.py normalize-corpus`） | v1.3 三层专有名词纠错引擎（FTS5 探针秒级扫描全库、跳过人工锁定行 `content_locked=1`） | `.venv` | 是（`--dry-run` 只读） | 否 |
@@ -196,8 +197,8 @@ Remove-Item -Recurse -Force -ErrorAction SilentlyContinue data\tmp_asr\qwen3_wav
 
 ### 5.3 底层 Qwen3-ASR 引擎直调（`scripts/qwen3_backfill.py`）
 
-- **项目位置**：`scripts/qwen3_backfill.py`（核心分句与对齐逻辑位于 `sixiwanzi_corpus/qwen_segmenter.py`）
-- **作用与内容**：独立执行本地 GPU `Qwen3-ASR-1.7B` + 向量化能量 VAD + `Qwen3-ForcedAligner-0.6B` 逐字时间戳对齐 + 停顿切句防拉伸；支持按成员动态裁剪热词、歌回/外语自适应语种，以及默认跳过含人工校对锁定（`content_locked=1`）的分 P。**适合单场测试或指定分 P 强制重录**。
+- **项目位置**：`scripts/qwen3_backfill.py`（分句与对齐位于 `sixiwanzi_corpus/qwen_segmenter.py`，歌曲预过滤位于 `sixiwanzi_corpus/song_filter.py`）
+- **作用与内容**：独立执行本地 GPU `Qwen3-ASR-1.7B` + 向量化能量 VAD + **AudioSet AST 纯音乐/歌曲预过滤（`stride=2.5s, edge_trim=4.5s`，可加 `--no-song-filter` 关闭）** + `Qwen3-ForcedAligner-0.6B` 逐字时间戳对齐 + 停顿切句防拉伸；支持按成员动态裁剪热词、歌回/外语自适应语种，以及默认跳过含人工校对锁定（`content_locked=1`）的分 P。**适合单场测试或指定分 P 强制重录**。
 - **必需环境**：必须使用 **`.venv-qwen-asr\Scripts\python.exe`**，并先设置 `PYTORCH_CUDA_ALLOC_CONF` 防止 Windows WDDM 显存膨胀。
 
 ```powershell
@@ -258,6 +259,37 @@ Stop-Process -Id <PID> -Force
 
 # 3. 跨年代 5-Prototype 声纹模板重建与留出集验证（不加 --apply 仅评测，加 --apply 写回 JSON）
 .\.venv\Scripts\python.exe scripts\upgrade_voiceprints.py
+```
+
+### 5.5 存量库纯音乐与歌曲歌词批量清洗（`scripts/clean_corpus_songs.py`）
+
+- **项目位置**：`scripts/clean_corpus_songs.py` + `sixiwanzi_corpus/song_filter.py`（使用 **`.venv-qwen-asr`**，模型缓存在 `data\models\ast-finetuned-audioset`）
+- **作用与内容**：使用 AudioSet AST（`MIT/ast-finetuned-audioset-10-10-0.4593`，`win=10s, stride=2.5s, edge_trim=4.5s, min_dur=20s`）识别存量录播中的纯音乐待机幻觉与中/外语歌曲段，单事务物理删除对应字幕并同步刷新 FTS5 与 `videos.line_count`（顺带清理漏网热词串联泄露句）。
+- **安全与续跑特性**：
+  - 严格跳过人工校对锁定行（`content_locked = 1`），边缘高置信主播句（`host, sim >= 0.55`）需 `>= 85%` 重叠才判定剔除；
+  - 已清洗分 P 自动标记 `videos.song_filter_status = 'done'`，支持随时中断/断点续跑；
+  - 优雅暂停：创建 `data\tmp_asr\PAUSE_SONG`，当前分 P 原子落库后退出并**自动清理哨兵**（无需手动删标记）。
+
+```powershell
+# 【前置环境变量】
+$env:PYTHONIOENCODING = "utf-8"
+$env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"
+
+# 【单场干跑预览】（不写库不删除）
+.\.venv-qwen-asr\Scripts\python.exe scripts\clean_corpus_songs.py --bvid BV14R1KzfEmT --dry-run
+
+# 【启动·全库未清洗分 P 断点续跑】（3 路预取 + 2.5s 步长，全库约 8.5~10 小时）
+.\.venv-qwen-asr\Scripts\python.exe scripts\clean_corpus_songs.py --limit 0 --prefetch 3 --log-file data\tmp_asr\song_clean.log
+
+# 【优雅暂停】（当前分 P 落库后自动清理 PAUSE_SONG 并退出；恢复只需重跑启动命令）
+New-Item -ItemType File -Force data\tmp_asr\PAUSE_SONG | Out-Null
+
+# 【查看日志与强制中止】
+Get-Content data\tmp_asr\song_clean.log -Tail 40 -Encoding UTF8
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'clean_corpus_songs' } | Select-Object ProcessId, Name, CommandLine | Format-List
+Stop-Process -Id <PID> -Force
+# 全部清洗结束后建议执行一次索引压缩与 WAL 回收：
+.\.venv\Scripts\python.exe run.py optimize-db
 ```
 
 ---
@@ -357,6 +389,7 @@ import sqlite3
 conn = sqlite3.connect("file:data/sixiwanzi_subtitles.db?mode=ro", uri=True)
 print("subtitle_status/lan:", conn.execute("SELECT subtitle_status, subtitle_lan, COUNT(*) FROM videos GROUP BY 1,2 ORDER BY 3 DESC").fetchall())
 print("voiceprint_status:  ", conn.execute("SELECT voiceprint_status, COUNT(*) FROM videos WHERE subtitle_status='ok' GROUP BY 1").fetchall())
+print("song_filter_status: ", conn.execute("SELECT song_filter_status, COUNT(*) FROM videos WHERE subtitle_status='ok' GROUP BY 1").fetchall())
 print("locked rows:        ", conn.execute("SELECT SUM(content_locked), SUM(speaker_locked) FROM subtitles").fetchone())
 '@ | .\.venv\Scripts\python.exe -
 
@@ -409,6 +442,7 @@ nvidia-smi
 | **暂停 / 恢复手动 Qwen3 流水线** | 暂停：创建 `data\tmp_asr\PAUSE_QWEN3`；恢复：删除该文件后重跑 |
 | **单独强制重录某个 BV 的某一 P** | `.venv-qwen-asr` 跑 `scripts\qwen3_backfill.py --bvid <BV> --page <P> --force`（先设 `PYTORCH_CUDA_ALLOC_CONF`） |
 | **只补跑未打分分 P 的 GPU 声纹** | `.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0`（优雅暂停：创建 `data\tmp_asr\PAUSE_SV`） |
+| **跑存量纯音乐与歌曲歌词物理清洗** | `.venv-qwen-asr` 跑 `scripts\clean_corpus_songs.py --limit 0 --log-file data\tmp_asr\song_clean.log`（优雅暂停：创建 `data\tmp_asr\PAUSE_SONG`） |
 | **跑一次 AI 错词巡检 / 根据我的改字更新错词表** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --ai-audit`（生成 `data\tmp_asr\ai_rule_audit.json` 后由 AI 分级评估 Tier 1/2/3 与 ASR 热词并提议更新） |
 | **扫描全库内置探针挖掘同音错词** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15` |
 | **预览并执行全库专有名词纠错** | 先 `run.py normalize-corpus --dry-run`，再 `run.py normalize-corpus` + `run.py optimize-db` |

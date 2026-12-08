@@ -35,6 +35,13 @@ from sixiwanzi_corpus.bilibili_client import BilibiliClient
 from sixiwanzi_corpus.config import AppConfig, load_config
 from sixiwanzi_corpus.db import CorpusDB, SubtitleRow, VideoRecord
 from sixiwanzi_corpus.qwen_segmenter import align_sentences_to_timestamps
+from sixiwanzi_corpus.song_filter import (
+    AstSongDetector,
+    DEFAULT_AST_MODEL_DIR,
+    filter_vad_chunks_by_song_intervals,
+    is_hotword_leak_text,
+    should_filter_subtitle,
+)
 
 ASR_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "Qwen3-ASR-1.7B"
 ALIGNER_MODEL_DIR = PROJECT_ROOT / "data" / "models" / "Qwen3-ForcedAligner-0.6B"
@@ -245,6 +252,8 @@ def build_vad_chunks(
 def _has_context_leak_or_hallucination(text: str) -> bool:
     if not text:
         return False
+    if is_hotword_leak_text(text):
+        return True
     hits = sum(1 for tok in _CONTEXT_TOKENS if tok in text)
     if hits >= 4 and ("四禧丸子" in text and ("上舰" in text or "虚拟区" in text or "小沐标" in text)):
         return True
@@ -635,6 +644,7 @@ def run_backfill(
     shard_total: int,
     force: bool,
     force_locked: bool,
+    no_song_filter: bool = False,
     log_file: Optional[str] = None,
 ) -> int:
     log_fp = None
@@ -688,8 +698,12 @@ def run_backfill(
     WAV_TMP_DIR.mkdir(parents=True, exist_ok=True)
     t_load = time.perf_counter()
     model = _load_qwen3_gpu_model(batch_size)
+    song_detector: Optional[AstSongDetector] = None
+    if not no_song_filter:
+        song_detector = AstSongDetector(model_dir=DEFAULT_AST_MODEL_DIR, device="cuda:0", batch_size=48).load()
     emit(
-        f"GPU 模型就绪: Qwen3-ASR-1.7B + ForcedAligner-0.6B (SDPA/TF32) "
+        f"GPU 模型就绪: Qwen3-ASR-1.7B + ForcedAligner-0.6B"
+        f"{' + AST歌曲过滤' if song_detector is not None else ''} (SDPA/TF32) "
         f"(加载 {time.perf_counter()-t_load:.2f}s, 显存 {torch.cuda.memory_allocated()/1024**3:.2f} GB)"
     )
 
@@ -756,12 +770,15 @@ def run_backfill(
                     actual_dur = round(len(arr) / sr, 2)
                     chunks = build_vad_chunks(arr, sr, max_chunk_sec=25.0)
                     sorted_chunks = sorted(chunks, key=lambda c: len(c[2]))
-                    del arr
+                    arr_for_ast = arr if song_detector is not None else None
+                    if song_detector is None:
+                        del arr
                     payload = {
                         "kind": "ready",
                         "idx": idx,
                         "item": item,
                         "chunks": sorted_chunks,
+                        "arr": arr_for_ast,
                         "sr": sr,
                         "actual_dur": actual_dur,
                         "prep_sec": round(time.perf_counter() - t_pre0, 1),
@@ -818,7 +835,18 @@ def run_backfill(
                 emit(f"[{idx}/{len(filtered_targets)}] [FAIL] {up} {b} P{p}: {msg['error']}")
                 continue
 
+            song_intervals = []
+            song_skipped_sec = 0
             try:
+                if song_detector is not None and msg.get("arr") is not None:
+                    song_intervals, _ = song_detector.detect_intervals(msg["arr"], sr=msg["sr"])
+                    msg["arr"] = None
+                    if song_intervals:
+                        filtered_chunks, song_skipped_sec = filter_vad_chunks_by_song_intervals(
+                            msg["chunks"], song_intervals, sr=msg["sr"]
+                        )
+                        msg["chunks"] = sorted(filtered_chunks, key=lambda c: len(c[2]))
+
                 sub_rows, st = transcribe_chunks_qwen3(
                     model,
                     msg["chunks"],
@@ -834,11 +862,26 @@ def run_backfill(
                     max_padded_sec=max_batch_sec,
                     max_align_tokens=max_align_tokens,
                 )
+                if sub_rows and (song_intervals or True):
+                    sub_rows = [
+                        r
+                        for r in sub_rows
+                        if not is_hotword_leak_text(r.content)
+                        and not should_filter_subtitle(
+                            r.start_sec,
+                            r.end_sec,
+                            song_intervals,
+                            speaker_label="unknown",
+                            speaker_sim=None,
+                            content_locked=0,
+                        )
+                    ]
             except Exception as exc:
                 failed_parts += 1
                 emit(f"[{idx}/{len(filtered_targets)}] [ERR_INFER] {up} {b} P{p}: {exc}")
                 continue
             finally:
+                msg["arr"] = None
                 msg["chunks"] = None
                 gc.collect()
                 try:
@@ -853,13 +896,14 @@ def run_backfill(
                             """
                             UPDATE videos
                                SET subtitle_lan = ?, subtitle_status = 'asr_empty',
+                                   song_filter_status = ?,
                                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                              WHERE bvid = ? AND page = ?
                             """,
-                            (QWEN3_LAN_TAG, b, p),
+                            (QWEN3_LAN_TAG, "done" if song_detector is not None else "none", b, p),
                         )
                 kept_existing += 1
-                emit(f"[{idx}/{len(filtered_targets)}] [EMPTY] {up} {b} P{p} 无有效人声 (prep={msg['prep_sec']}s)")
+                emit(f"[{idx}/{len(filtered_targets)}] [EMPTY] {up} {b} P{p} 无有效人声 (prep={msg['prep_sec']}s, song_skip={song_skipped_sec}s)")
                 continue
 
             vid_rec = VideoRecord(
@@ -879,22 +923,24 @@ def run_backfill(
                 line_count=len(sub_rows),
                 is_visible=int(item.get("is_visible") if item.get("is_visible") is not None else 1),
                 voiceprint_status="none",
+                song_filter_status="done" if song_detector is not None else "none",
                 extra_meta=str(item.get("extra_meta") or "{}"),
             )
             ins, _ = db.save_video_and_subtitles(vid_rec, sub_rows, replace_existing=True)
             with db.session() as conn:
                 conn.execute(
-                    "UPDATE videos SET voiceprint_status = 'none' WHERE bvid = ? AND page = ?",
-                    (b, p),
+                    "UPDATE videos SET voiceprint_status = 'none', song_filter_status = ? WHERE bvid = ? AND page = ?",
+                    ("done" if song_detector is not None else "none", b, p),
                 )
 
             ok_parts += 1
             total_old_lines += old_lines
             total_new_lines += ins
+            song_note = f", song_skip={len(song_intervals)}段/{song_skipped_sec}s" if song_intervals else ""
             emit(
                 f"[{idx}/{len(filtered_targets)}] [OK/{item['tier']}] {up} {b} P{p} "
                 f"({old_lan or 'empty'} {old_lines} -> qwen3 {ins} 条 | "
-                f"dur={dur}s, speech={st['speech_sec']}s, chunks={st['chunks']}, "
+                f"dur={dur}s, speech={st['speech_sec']}s, chunks={st['chunks']}{song_note}, "
                 f"prep={msg['prep_sec']}s, gpu={st['infer_sec']}s, RTF={st['rtf']}, "
                 f"vram={st.get('peak_vram_gb', 0)}/{st.get('peak_res_gb', 0)}G, retry={st['retries']}) | {str(item.get('title') or '')[:20]}"
             )
@@ -939,6 +985,7 @@ def main() -> None:
     parser.add_argument("--shard-total", type=int, default=1, help="总分片数（24GB Windows 桌面稳态推荐 1）")
     parser.add_argument("--force", action="store_true", help="强制覆盖已经是 asr-qwen3-1.7b 的分 P")
     parser.add_argument("--force-locked", action="store_true", help="强制覆盖含人工校对锁定的分 P（默认跳过保护）")
+    parser.add_argument("--no-song-filter", action="store_true", help="关闭转录前 AST 纯音乐/歌曲段过滤")
     parser.add_argument("--log-file", help="可选：同步追加 UTF-8 日志到指定文件路径")
     args = parser.parse_args()
     raise SystemExit(
@@ -957,6 +1004,7 @@ def main() -> None:
             shard_total=args.shard_total,
             force=args.force,
             force_locked=args.force_locked,
+            no_song_filter=args.no_song_filter,
             log_file=args.log_file,
         )
     )

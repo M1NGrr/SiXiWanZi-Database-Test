@@ -447,6 +447,8 @@ def commit_completed_from_cache(
                     )
 
                 vdict["line_count"] = actual_count
+                if not vdict.get("song_filter_status"):
+                    vdict["song_filter_status"] = "none"
                 vdict["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 mconn.execute(upsert_sql, [vdict.get(c) for c in VIDEO_COLS])
                 committed_keys.append((bvid, page))
