@@ -10,7 +10,7 @@ import io
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import qrcode
 import qrcode.image.svg
@@ -25,6 +25,8 @@ from sixiwanzi_corpus.manual_backfill import (
     backfill_manual_video,
     extract_bvid,
     parse_override_pub_date,
+    precheck_manual_video,
+    resolve_staged_backfill,
 )
 from sixiwanzi_corpus.normalizer import (
     DEFAULT_RULES_PATH,
@@ -64,6 +66,18 @@ class IngestStartRequest(BaseModel):
     check_new_parts: bool = Field(default=False, description="是否强制复检远端分 P 列表以发现同 BV 追加的新分 P")
 
 
+class ManualBackfillPrecheckRequest(BaseModel):
+    video: str = Field(..., min_length=6, description="B 站 BV 号或完整视频链接")
+    up_name: Optional[str] = Field(
+        default=None,
+        description="归属成员简称/别名/UID（沐霂/又一/恬豆/梨安；非官方账号投稿的民间录播必填）",
+    )
+    pages: Optional[List[int]] = Field(default=None, description="可选：仅检查指定分 P 列表")
+    pub_date: Optional[str] = Field(
+        default=None, description="可选：覆写日期 YYYY-MM-DD（默认按视频投稿时间）"
+    )
+
+
 class ManualBackfillRequest(BaseModel):
     video: str = Field(..., min_length=6, description="B 站 BV 号或完整视频链接")
     up_name: Optional[str] = Field(
@@ -77,12 +91,20 @@ class ManualBackfillRequest(BaseModel):
     title: Optional[str] = Field(default=None, description="可选：自定义标题（默认使用 B 站原标题）")
     note: str = Field(default="", max_length=300, description="可选：补录备注")
     register_only: bool = Field(
-        default=False, description="True=仅登记为 pending 立即返回；False=后台一键完成转录/声纹/纠错"
+        default=False, description="True=仅登记为 pending 立即返回；False=后台一键完成隔离暂存转录/查重/声纹/纠错/合入"
     )
+    skip_dedup: bool = Field(default=False, description="跳过转录后主库 FTS5 文本重合查重门禁")
     skip_voiceprint: bool = Field(default=False, description="跳过声纹打分")
     skip_normalize: bool = Field(default=False, description="跳过专有名词纠错")
     skip_optimize: bool = Field(default=False, description="跳过 FTS5 索引优化")
     force: bool = Field(default=False, description="是否强制重录已有分 P")
+
+
+class ManualBackfillResolveRequest(BaseModel):
+    action: Literal["commit", "discard"] = Field(
+        ..., description="commit=复用暂存转录结果强行声纹入库；discard=放弃并清理暂存（主库零改动）"
+    )
+    bvid: Optional[str] = Field(default=None, description="可选：显式指定待裁决的 BV 号（默认取当前挂起任务）")
 
 
 class SubtitleEditRequest(BaseModel):
@@ -210,6 +232,11 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
     backfill_state: Dict[str, Any] = {
         "running": False,
         "bvid": "",
+        "stage": "idle",
+        "progress": 0,
+        "stage_label": "空闲",
+        "duplicate_report": None,
+        "pending_resolution": None,
         "logs": [],
         "last_result": None,
         "last_error": None,
@@ -222,6 +249,12 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
             backfill_state["logs"].append(f"[{ts}] {msg}")
             if len(backfill_state["logs"]) > 500:
                 backfill_state["logs"] = backfill_state["logs"][-500:]
+
+    def _set_backfill_stage(stage: str, progress: int, label: str) -> None:
+        with backfill_lock:
+            backfill_state["stage"] = stage
+            backfill_state["progress"] = max(0, min(100, int(progress)))
+            backfill_state["stage_label"] = label
 
     def _append_log(msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -366,8 +399,35 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
             return dict(ingest_state)
 
     @router.post(
+        "/videos/backfill/precheck",
+        summary="单视频主动补录前置零 GPU 查重预检（比对主库同成员相近日期/时长/标题场次）",
+    )
+    def manual_backfill_precheck_endpoint(body: ManualBackfillPrecheckRequest) -> Dict[str, Any]:
+        cfg = load_config(db_path=db.db_path)
+        try:
+            bvid = extract_bvid(body.video)
+            if body.pub_date:
+                parse_override_pub_date(body.pub_date)
+            if body.up_name and body.up_name.strip():
+                if cfg.resolve_member(body.up_name.strip()) is None:
+                    valid = " / ".join(m.up_name for m in cfg.members)
+                    raise ValueError(f"无法识别归属成员 {body.up_name!r}，请指定：{valid}")
+            return precheck_manual_video(
+                db,
+                cfg,
+                bvid,
+                up_name=body.up_name,
+                pages_filter=body.pages,
+                pub_date_override=body.pub_date,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"拉取视频信息或查重预检失败: {exc}")
+
+    @router.post(
         "/videos/backfill",
-        summary="主动补录单个视频（支持民间录播/非回放列表视频，按投稿时间插入；仅本地后端私有入口）",
+        summary="主动补录单个视频（支持民间录播/非回放列表视频，隔离暂存+FTS5查重门禁；仅本地后端私有入口）",
     )
     def manual_backfill_video_endpoint(body: ManualBackfillRequest) -> Dict[str, Any]:
         cfg = load_config(db_path=db.db_path)
@@ -406,6 +466,11 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
                 raise HTTPException(status_code=409, detail="当前已有主动补录任务正在运行")
             backfill_state["running"] = True
             backfill_state["bvid"] = bvid
+            backfill_state["stage"] = "registering"
+            backfill_state["progress"] = 5
+            backfill_state["stage_label"] = f"正在启动隔离暂存补录 ({bvid})..."
+            backfill_state["duplicate_report"] = None
+            backfill_state["pending_resolution"] = None
             backfill_state["logs"] = []
             backfill_state["last_result"] = None
             backfill_state["last_error"] = None
@@ -422,18 +487,35 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
                     title_override=body.title,
                     note=body.note,
                     register_only=False,
+                    skip_dedup=body.skip_dedup,
                     skip_voiceprint=body.skip_voiceprint,
                     skip_normalize=body.skip_normalize,
                     skip_optimize=body.skip_optimize,
                     force=body.force,
                     progress_cb=_append_backfill_log,
+                    stage_cb=_set_backfill_stage,
                 )
                 with backfill_lock:
                     backfill_state["last_result"] = res
+                    if res.get("status") == "duplicate_blocked":
+                        backfill_state["duplicate_report"] = res.get("duplicate_report")
+                        backfill_state["pending_resolution"] = {
+                            "bvid": res.get("bvid") or bvid,
+                            "pages": body.pages,
+                            "force": body.force,
+                            "skip_voiceprint": body.skip_voiceprint,
+                            "skip_normalize": body.skip_normalize,
+                            "skip_optimize": body.skip_optimize,
+                        }
+                    else:
+                        backfill_state["duplicate_report"] = None
+                        backfill_state["pending_resolution"] = None
             except Exception as exc:
                 _append_backfill_log(f"主动补录失败：{exc}")
                 with backfill_lock:
                     backfill_state["last_error"] = str(exc)
+                    backfill_state["stage"] = "failed"
+                    backfill_state["stage_label"] = f"补录失败：{exc}"
             finally:
                 with backfill_lock:
                     backfill_state["running"] = False
@@ -442,7 +524,100 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
         threading.Thread(target=_bf_worker, daemon=True).start()
         return {"started": True, "bvid": bvid, "status_url": "/api/v1/admin/videos/backfill/status"}
 
-    @router.get("/videos/backfill/status", summary="查询主动补录后台任务进度与结果")
+    @router.post(
+        "/videos/backfill/resolve",
+        summary="人工裁决被 FTS5 查重拦截在暂存库的补录任务（discard=放弃清理 / commit=免重跑转录强行入库）",
+    )
+    def manual_backfill_resolve_endpoint(body: ManualBackfillResolveRequest) -> Dict[str, Any]:
+        cfg = load_config(db_path=db.db_path)
+        with backfill_lock:
+            if backfill_state["running"]:
+                raise HTTPException(status_code=409, detail="当前已有主动补录任务正在运行，请稍后")
+            pending = dict(backfill_state["pending_resolution"]) if backfill_state.get("pending_resolution") else None
+
+        target_bvid = (body.bvid or "").strip() or (str(pending["bvid"]) if pending else "")
+        if not target_bvid:
+            raise HTTPException(status_code=400, detail="当前没有待裁决的暂存补录任务")
+        try:
+            target_bvid = extract_bvid(target_bvid)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        eff_pages = pending.get("pages") if pending else None
+        eff_force = bool(pending.get("force", False)) if pending else False
+        eff_skip_vp = bool(pending.get("skip_voiceprint", False)) if pending else False
+        eff_skip_norm = bool(pending.get("skip_normalize", False)) if pending else False
+        eff_skip_opt = bool(pending.get("skip_optimize", False)) if pending else False
+
+        if body.action == "discard":
+            try:
+                res = resolve_staged_backfill(
+                    db,
+                    cfg,
+                    target_bvid,
+                    action="discard",
+                    pages_filter=eff_pages,
+                    progress_cb=_append_backfill_log,
+                    stage_cb=_set_backfill_stage,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            with backfill_lock:
+                backfill_state["pending_resolution"] = None
+                backfill_state["duplicate_report"] = None
+                backfill_state["last_result"] = res
+                backfill_state["last_error"] = None
+                backfill_state["last_finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            return res
+
+        # action == "commit"：后台复用暂存字幕执行声纹 + 纠错 + 原子合入主库
+        with backfill_lock:
+            backfill_state["running"] = True
+            backfill_state["bvid"] = target_bvid
+            backfill_state["stage"] = "voiceprinting"
+            backfill_state["progress"] = 74
+            backfill_state["stage_label"] = f"管理员强行入库：复用暂存字幕，启动声纹打分 ({target_bvid})..."
+            backfill_state["duplicate_report"] = None
+            backfill_state["pending_resolution"] = None
+            backfill_state["last_error"] = None
+
+        def _resolve_worker() -> None:
+            try:
+                res = resolve_staged_backfill(
+                    db,
+                    cfg,
+                    target_bvid,
+                    action="commit",
+                    pages_filter=eff_pages,
+                    skip_voiceprint=eff_skip_vp,
+                    skip_normalize=eff_skip_norm,
+                    skip_optimize=eff_skip_opt,
+                    force=eff_force,
+                    progress_cb=_append_backfill_log,
+                    stage_cb=_set_backfill_stage,
+                )
+                with backfill_lock:
+                    backfill_state["last_result"] = res
+            except Exception as exc:
+                _append_backfill_log(f"强行入库失败：{exc}")
+                with backfill_lock:
+                    backfill_state["last_error"] = str(exc)
+                    backfill_state["stage"] = "failed"
+                    backfill_state["stage_label"] = f"强行入库失败：{exc}"
+            finally:
+                with backfill_lock:
+                    backfill_state["running"] = False
+                    backfill_state["last_finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+        threading.Thread(target=_resolve_worker, daemon=True).start()
+        return {
+            "started": True,
+            "action": "commit",
+            "bvid": target_bvid,
+            "status_url": "/api/v1/admin/videos/backfill/status",
+        }
+
+    @router.get("/videos/backfill/status", summary="查询主动补录后台任务进度、阶段与查重拦截报告")
     def manual_backfill_status() -> Dict[str, Any]:
         with backfill_lock:
             return dict(backfill_state)

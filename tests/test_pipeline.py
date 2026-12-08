@@ -1142,13 +1142,16 @@ def test_manual_backfill_community_video_chronological_and_admin_isolation(tmp_p
             client=fake_bili,  # type: ignore[arg-type]
         )
 
-    # 3. 指定成员别名（大沐博士 -> 沐霂）执行完整补录（模拟 Qwen3 + 声纹回调）
-    def fake_qwen(bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
-        rec = db.get_video(bvid, 1)
+    # 3. 指定成员别名（大沐博士 -> 沐霂）执行完整补录（模拟隔离暂存库 Qwen3 + 声纹回调）
+    def fake_qwen(target_db: CorpusDB, bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
+        # 中间态仅写入隔离暂存库，主库此时不应存在该 BV
+        assert target_db.db_path != db.db_path
+        assert db.get_video(bvid, 1) is None
+        rec = target_db.get_video(bvid, 1)
         assert rec is not None
         assert rec["up_name"] == "沐霂"
         assert rec["pub_date"] == "2026-11-23"
-        db.save_video_and_subtitles(
+        target_db.save_video_and_subtitles(
             VideoRecord(
                 bvid=bvid,
                 page=1,
@@ -1182,10 +1185,10 @@ def test_manual_backfill_community_video_chronological_and_admin_isolation(tmp_p
         )
         return {"ran": True, "returncode": 0}
 
-    def fake_sv(bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
-        win = SearchService(db).get_subtitle_window(bvid, 1)
+    def fake_sv(target_db: CorpusDB, bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
+        win = SearchService(target_db).get_subtitle_window(bvid, 1)
         sid = win["items"][0]["id"]
-        db.update_part_voiceprint_scores(bvid, 1, [(sid, "host", 0.78, "沐霂")], status="done")
+        target_db.update_part_voiceprint_scores(bvid, 1, [(sid, "host", 0.78, "沐霂")], status="done")
         return {"ran": True, "parts_scored": 1, "parts_failed": 0}
 
     res = backfill_manual_video(
@@ -2021,3 +2024,355 @@ def test_admin_resegment_merge_split_delete_revert_and_guards(tmp_path: Path) ->
     assert r_rev_del.json()["restored_count"] == 1
     assert db.get_video("BV1RESEG00001", 1)["line_count"] == 4
     assert svc.search(SearchQuery(q="幻觉乱码废句测试", fuzzy=False))["pagination"]["total"] == 1
+
+
+def test_manual_backfill_two_layer_dedup_staging_and_resolve(tmp_path: Path) -> None:
+    """验证单视频主动补录两层查重 + 独立暂存库隔离 + 拦截后放弃/免重跑转录强行入库与公私隔离."""
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+    from sixiwanzi_corpus.manual_backfill import (
+        backfill_manual_video,
+        check_staged_duplicate_against_main,
+        extract_title_dates,
+        precheck_manual_video,
+        resolve_staged_backfill,
+    )
+
+    # 1. 标题日期提取校验（多格式 + 跨年补档保护）
+    assert extract_title_dates("【直播回放】2026年11月23日 沐霂歌回") == ["2026-11-23"]
+    assert extract_title_dates("【民间录播】2026.11.23 完整补档") == ["2026-11-23"]
+    assert extract_title_dates("20261123 录屏备份") == ["2026-11-23"]
+    assert extract_title_dates("261123 沐霂杂谈") == ["2026-11-23"]
+    assert extract_title_dates("【补档】12月31日 跨年晚会", fallback_date="2027-01-02") == ["2026-12-31"]
+
+    db_file = tmp_path / "dedup_main.db"
+    staging_file = tmp_path / "dedup_staging.db"
+    cfg = load_config(db_path=db_file)
+    main_db = CorpusDB(db_file)
+    staging_db = CorpusDB(staging_file)
+    main_db.init_db()
+    staging_db.init_db()
+
+    # 在主库写入一场两分 P 官方回放（2026-11-23，总时长 3600s + 1800s = 5400s，含 12 句高区分度字幕）
+    distinct_lines = [
+        "今天下午我们去吃了特别辣的重庆老火锅差点没辣晕过去",
+        "刚才快递小哥给我送了一个超级巨大的毛绒熊猫抱枕过来",
+        "这把双人成行的木头桥关卡我怎么跳都跳不过去太难了",
+        "昨天排练新单曲的副歌舞蹈动作把我的膝盖都磨红了一块",
+        "大家有没有看过那部讲深海潜水员探索沉船遗迹的纪录片",
+        "我们下周三准备和姐妹们一起连麦打一场恐怖逃生联机游戏",
+        "我刚刚把电脑桌面所有文件夹按照彩虹颜色重新整理了一遍",
+        "这首爵士钢琴曲的转调部分我练了整整三个星期才顺下来",
+        "前几天在宠物店看到一只耳朵折起来的灰色小猫特别粘人",
+        "今晚直播结束后我要把之前囤的草莓味布丁全部消灭干净",
+        "刚刚那个弹幕说的太空电梯科幻小说结局反转真的太精彩了",
+        "接下来让我们一起听完这首压轴原创抒情曲再和大家说晚安",
+    ]
+    main_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OFFDUP0001",
+            page=1,
+            cid=10001,
+            up_uid=1878154667,
+            up_name="沐霂",
+            raw_up_name="沐霂是MUMU呀",
+            title="【直播回放】双人成行与深夜杂谈 2026年11月23日20点场",
+            pub_date="2026-11-23",
+            pub_ts=1763900000,
+            duration_sec=3600,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OFFDUP0001",
+                page=1,
+                pub_date="2026-11-23",
+                start_sec=100.0 + i * 180.0,
+                end_sec=106.0 + i * 180.0,
+                content=line,
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+            for i, line in enumerate(distinct_lines[:8])
+        ],
+    )
+    main_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1OFFDUP0001",
+            page=2,
+            cid=10002,
+            up_uid=1878154667,
+            up_name="沐霂",
+            raw_up_name="沐霂是MUMU呀",
+            title="【直播回放】双人成行与深夜杂谈 2026年11月23日20点场",
+            pub_date="2026-11-23",
+            pub_ts=1763900000,
+            duration_sec=1800,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1OFFDUP0001",
+                page=2,
+                pub_date="2026-11-23",
+                start_sec=60.0 + i * 150.0,
+                end_sec=66.0 + i * 150.0,
+                content=line,
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+            for i, line in enumerate(distinct_lines[8:])
+        ],
+    )
+
+    class FakeDedupBili:
+        def get_video_info(self, bvid: str) -> VideoInfo:
+            if bvid == "BV1COMMDUP001":
+                # 民间录播次日上传同一场（单 P 合并 5250s vs 官方 2P 合计 5400s）
+                return VideoInfo(
+                    bvid=bvid,
+                    aid=88801,
+                    title="【民间录播】2026.11.23 沐霂双人成行与深夜杂谈 完整版",
+                    desc="民间压制合集",
+                    up_uid=99999901,
+                    raw_up_name="热心录播侠",
+                    pub_ts=1763986400,
+                    pub_date="2026-11-24",
+                    duration_sec=5250,
+                    pages=[VideoPageInfo(page=1, cid=888011, part_title="合集", duration_sec=5250)],
+                )
+            # 完全不同日期的一场新录播
+            return VideoInfo(
+                bvid=bvid,
+                aid=88802,
+                title="【民间录播】2026.10.05 沐霂国庆户外游记闲聊",
+                desc="全新场次",
+                up_uid=99999902,
+                raw_up_name="热心录播侠",
+                pub_ts=1759665600,
+                pub_date="2026-10-05",
+                duration_sec=4200,
+                pages=[VideoPageInfo(page=1, cid=888021, part_title="全场", duration_sec=4200)],
+            )
+
+    fake_bili = FakeDedupBili()
+
+    # 2. 第一层零 GPU 预检：命中同日期 + 相近总时长官方回放（单 P vs 2P 聚合）
+    pre_dup = precheck_manual_video(
+        main_db, cfg, "BV1COMMDUP001", up_name="沐霂", client=fake_bili  # type: ignore[arg-type]
+    )
+    assert pre_dup["has_suspected_duplicate"] is True
+    assert pre_dup["needs_confirmation"] is True
+    assert pre_dup["suspected_duplicates"][0]["bvid"] == "BV1OFFDUP0001"
+    assert pre_dup["suspected_duplicates"][0]["severity"] == "high"
+    assert pre_dup["suspected_duplicates"][0]["page_count"] == 2
+
+    # 非重复新日期场次预检应直接放行
+    pre_clean = precheck_manual_video(
+        main_db, cfg, "BV1COMMNEW002", up_name="沐霂", client=fake_bili  # type: ignore[arg-type]
+    )
+    assert pre_clean["has_suspected_duplicate"] is False
+    assert pre_clean["needs_confirmation"] is False
+
+    # 3. 第二层隔离暂存 + FTS5 文本重合拦截（模拟裁掉 900s 片头后的偏移时间轴）
+    sv_calls = {"count": 0}
+    qwen_calls = {"count": 0}
+    stages_seen: List[str] = []
+
+    def fake_qwen_dup(target_db: CorpusDB, bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
+        qwen_calls["count"] += 1
+        rec = target_db.get_video(bvid, 1)
+        assert rec is not None
+        # 写入 10 句：其中 8 句与主库 BV1OFFDUP0001 P1 内容重合（但时间戳整体平移 -50s 且有轻微首尾断句变化）
+        staged_rows = [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid=bvid,
+                page=1,
+                pub_date=rec["pub_date"],
+                start_sec=50.0 + i * 180.0,
+                end_sec=56.0 + i * 180.0,
+                content=f"嗯{line}呀",
+                source="qwen3_asr",
+            )
+            for i, line in enumerate(distinct_lines[:8])
+        ] + [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid=bvid,
+                page=1,
+                pub_date=rec["pub_date"],
+                start_sec=1600.0,
+                end_sec=1605.0,
+                content="谢谢老板送来的大航海舰长欢迎来到直播间晚上好",
+                source="qwen3_asr",
+            ),
+            SubtitleRow(
+                up_name="沐霂",
+                bvid=bvid,
+                page=1,
+                pub_date=rec["pub_date"],
+                start_sec=1700.0,
+                end_sec=1705.0,
+                content="这是一句全新独有开场白只有民间压制版才附带的片尾花絮",
+                source="qwen3_asr",
+            ),
+        ]
+        target_db.save_video_and_subtitles(
+            VideoRecord(
+                bvid=bvid,
+                page=1,
+                cid=888011,
+                up_uid=99999901,
+                up_name=rec["up_name"],
+                raw_up_name=rec["raw_up_name"],
+                title=rec["title"],
+                part_title=rec["part_title"],
+                pub_date=rec["pub_date"],
+                pub_ts=int(rec["pub_ts"]),
+                duration_sec=5250,
+                subtitle_lan="asr-qwen3-1.7b",
+                subtitle_status="ok",
+                voiceprint_status="none",
+                extra_meta=rec["extra_meta"],
+            ),
+            staged_rows,
+            replace_existing=True,
+        )
+        return {"ran": True, "returncode": 0}
+
+    def fake_sv_counter(target_db: CorpusDB, bvid: str, pages: Any, force: bool) -> Dict[str, Any]:
+        sv_calls["count"] += 1
+        win = SearchService(target_db).get_subtitle_window(bvid, 1)
+        pairs = [(it["id"], "host", 0.77, "沐霂") for it in win["items"]]
+        target_db.update_part_voiceprint_scores(bvid, 1, pairs, status="done")
+        return {"ran": True, "parts_scored": 1, "parts_failed": 0}
+
+    res_blocked = backfill_manual_video(
+        main_db,
+        cfg,
+        "BV1COMMDUP001",
+        up_name="沐霂",
+        staging_db=staging_db,
+        client=fake_bili,  # type: ignore[arg-type]
+        qwen_runner=fake_qwen_dup,
+        voiceprint_runner=fake_sv_counter,
+        stage_cb=lambda st, pct, lbl: stages_seen.append(st),
+    )
+    assert res_blocked["status"] == "duplicate_blocked"
+    assert "blocked_duplicate" in stages_seen
+    assert sv_calls["count"] == 0  # 拦截发生在声纹打分之前，省去声纹耗时
+    assert main_db.get_video("BV1COMMDUP001", 1) is None  # 主库零写入、零污染
+    assert staging_db.get_video("BV1COMMDUP001", 1) is not None  # 暂存库保留转录结果供裁决
+    rep = res_blocked["duplicate_report"]
+    assert rep["is_duplicate"] is True
+    assert rep["best_match"]["bvid"] == "BV1OFFDUP0001"
+    assert rep["matched_samples"] >= 8
+    assert len(rep["sample_pairs"]) >= 3
+
+    # 4. 人工裁决一：放弃并清理暂存 -> 主库仍无该 BV，暂存库已清空
+    res_discard = resolve_staged_backfill(
+        main_db, cfg, "BV1COMMDUP001", action="discard", staging_db=staging_db
+    )
+    assert res_discard["status"] == "discarded"
+    assert res_discard["removed_videos"] == 1
+    assert staging_db.get_video("BV1COMMDUP001", 1) is None
+    assert main_db.get_video("BV1COMMDUP001", 1) is None
+
+    # 5. 人工裁决二：再次拦截后选择「仍强制入库」-> 免重跑 Qwen3，直接声纹+纠错+原子合入主库并清空暂存
+    res_blocked2 = backfill_manual_video(
+        main_db,
+        cfg,
+        "BV1COMMDUP001",
+        up_name="沐霂",
+        staging_db=staging_db,
+        client=fake_bili,  # type: ignore[arg-type]
+        qwen_runner=fake_qwen_dup,
+        voiceprint_runner=fake_sv_counter,
+    )
+    assert res_blocked2["status"] == "duplicate_blocked"
+    qwen_before_commit = qwen_calls["count"]
+
+    res_commit = resolve_staged_backfill(
+        main_db,
+        cfg,
+        "BV1COMMDUP001",
+        action="commit",
+        staging_db=staging_db,
+        voiceprint_runner=fake_sv_counter,
+    )
+    assert res_commit["status"] == "ok"
+    assert res_commit["forced_override"] is True
+    assert qwen_calls["count"] == qwen_before_commit  # 免重跑 Qwen3
+    assert sv_calls["count"] == 1
+    assert staging_db.get_video("BV1COMMDUP001", 1) is None  # 暂存已清理
+    committed_main = main_db.get_video("BV1COMMDUP001", 1)
+    assert committed_main is not None
+    assert committed_main["subtitle_status"] == "ok"
+    assert committed_main["voiceprint_status"] == "done"
+
+    # 6. 非重复内容 FTS5 查重不得误报
+    staging_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1COMMNEW002",
+            page=1,
+            up_name="沐霂",
+            pub_date="2026-10-05",
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1COMMNEW002",
+                page=1,
+                pub_date="2026-10-05",
+                start_sec=10.0 + i * 20.0,
+                end_sec=15.0 + i * 20.0,
+                content=txt,
+                source="qwen3_asr",
+            )
+            for i, txt in enumerate(
+                [
+                    "国庆假期第一天我早起去公园散步看到了满湖荷花盛开",
+                    "中午在西湖边的小馆子点了一盘清炒虾仁和西湖醋鱼",
+                    "下午坐游船逛了三潭印月微风吹过来感觉特别舒服惬意",
+                    "晚上去逛夜市买了两串糖葫芦还有一盏手工兔子灯笼",
+                    "回酒店之后我拍了好多夜景照片准备明天整理发给大家看",
+                    "这次户外旅行 vlog 剪辑完成后一定会第一时间分享给各位",
+                ]
+            )
+        ],
+    )
+    clean_rep = check_staged_duplicate_against_main(main_db, staging_db, "BV1COMMNEW002", "沐霂")
+    assert clean_rep["is_duplicate"] is False
+
+    # 7. 新私有路由公私隔离校验（precheck / resolve 在公网模式必须严格 404）
+    pub_client = TestClient(create_app(db_path=db_file, enable_admin=False))
+    assert pub_client.post(
+        "/api/v1/admin/videos/backfill/precheck", json={"video": "BV1COMMDUP001", "up_name": "沐霂"}
+    ).status_code == 404
+    assert pub_client.post(
+        "/api/v1/admin/videos/backfill/resolve", json={"action": "discard"}
+    ).status_code == 404
+
+    loc_client = TestClient(create_app(db_path=db_file, enable_admin=True))
+    st_resp = loc_client.get("/api/v1/admin/videos/backfill/status")
+    assert st_resp.status_code == 200
+    st_json = st_resp.json()
+    assert st_json["stage"] == "idle"
+    assert st_json["progress"] == 0
+    assert "duplicate_report" in st_json
+    assert loc_client.post(
+        "/api/v1/admin/videos/backfill/precheck", json={"video": "bad-input", "up_name": "沐霂"}
+    ).status_code == 400
+    assert loc_client.post(
+        "/api/v1/admin/videos/backfill/resolve", json={"action": "discard"}
+    ).status_code == 400

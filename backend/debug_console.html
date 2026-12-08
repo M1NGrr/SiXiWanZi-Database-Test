@@ -250,6 +250,38 @@
     .rs-table select {
       padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 5px; font-size: 12px; background: #fff;
     }
+    .bf-progress-wrap {
+      margin-top: 12px; padding: 10px 12px; background: #f8fafc;
+      border: 1px solid #e2e8f0; border-radius: 8px;
+    }
+    .bf-progress-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12.5px; margin-bottom: 6px; gap: 8px;
+    }
+    .bf-progress-track {
+      width: 100%; height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden;
+    }
+    .bf-progress-fill {
+      height: 100%; width: 0%; background: var(--primary); border-radius: 999px;
+      transition: width .35s ease, background-color .25s ease;
+    }
+    .bf-progress-fill.is-ok { background: var(--ok); }
+    .bf-progress-fill.is-warn { background: var(--warn); }
+    .bf-progress-fill.is-err { background: var(--danger); }
+    .bf-alert {
+      margin-top: 12px; padding: 12px 14px; border-radius: 8px; font-size: 12.5px; line-height: 1.55;
+    }
+    .bf-alert-warn { background: var(--warn-soft); border: 1px solid #fcd34d; color: #78350f; }
+    .bf-alert-block { background: #fff7ed; border: 1px solid #fdba74; color: #7c2d12; }
+    .bf-cand-item {
+      background: #fff; border: 1px solid #fde68a; border-radius: 6px;
+      padding: 8px 10px; margin-top: 6px; color: var(--text);
+    }
+    .bf-dup-table { width: 100%; border-collapse: collapse; margin-top: 8px; background: #fff; border-radius: 6px; overflow: hidden; }
+    .bf-dup-table th, .bf-dup-table td {
+      padding: 6px 8px; border: 1px solid #fed7aa; font-size: 12px; text-align: left; vertical-align: top;
+    }
+    .bf-dup-table th { background: #ffedd5; color: #9a3412; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -747,7 +779,7 @@
     <div class="panel">
       <h3 style="margin:0 0 6px;">3. 单视频主动补录（支持民间录播 / 未进官方回放列表）</h3>
       <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">
-        支持粘贴裸 BV 号或完整 B 站链接，默认<b>按视频投稿时间</b>插入转录库时间轴，一键串联「登记 → Qwen3-ASR-1.7B 转录 → 5-Prototype 声纹打分 → 词表纠错 → FTS5 优化」（不影响官方回放列表定时增量；仅本地后台可见）。
+        支持粘贴裸 BV 号或完整 B 站链接，默认<b>按视频投稿时间</b>插入转录库时间轴。内置<b>两层查重 + 隔离暂存保护</b>：点击后先做零 GPU 日期/时长预检；转录全程在独立暂存库运行并在声纹前做主库 FTS5 内容查重，通过后才原子合入本地主库（晚 21:00 自动热同步上云，不影响线上公网可用性）。
       </div>
       <div class="filters-row" style="margin-top:0;">
         <label style="flex:1;min-width:280px;display:flex;align-items:center;gap:6px;">
@@ -790,6 +822,24 @@
         <span id="backfillStatusText" style="font-size:13px;color:var(--muted);">空闲</span>
         <button class="link-btn hidden" id="backfillJumpBtn" onclick="jumpToBackfilledVideo()">搜本场字幕 ↗</button>
       </div>
+
+      <!-- 第一层零 GPU 预检警告卡（有疑似重复时展开） -->
+      <div id="bfPrecheckBox" class="bf-alert bf-alert-warn hidden"></div>
+
+      <!-- 补录阶段进度条 -->
+      <div id="bfProgressWrap" class="bf-progress-wrap hidden">
+        <div class="bf-progress-head">
+          <b id="bfStageLabel" style="color:var(--text);">准备中...</b>
+          <span id="bfProgressPct" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);">0%</span>
+        </div>
+        <div class="bf-progress-track">
+          <div id="bfProgressFill" class="bf-progress-fill" style="width:0%;"></div>
+        </div>
+      </div>
+
+      <!-- 第二层 FTS5 查重拦截报告卡（转录后发现与主库高度重合时展开） -->
+      <div id="bfDuplicateBox" class="bf-alert bf-alert-block hidden"></div>
+
       <div style="margin-top:12px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
           <b style="font-size:13px;">主动补录实时日志</b>
@@ -915,6 +965,7 @@ let qrTimer = null;
 let ingestTimer = null;
 let backfillTimer = null;
 let lastBackfillBvid = '';
+let pendingBackfillBody = null;
 let toastTimer = null;
 
 function showToast(msg, isErr) {
@@ -2756,6 +2807,264 @@ function parseBackfillPagesInput(raw) {
   return nums.length ? Array.from(new Set(nums)) : null;
 }
 
+function formatDurationZh(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  if (!s) return '未知时长';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}小时${m}分`;
+  if (m > 0) return `${m}分${r}秒`;
+  return `${r}秒`;
+}
+
+function hideBackfillPrecheckBox() {
+  const box = document.getElementById('bfPrecheckBox');
+  if (box) { box.classList.add('hidden'); box.innerHTML = ''; }
+}
+
+function cancelBackfillPrecheck() {
+  pendingBackfillBody = null;
+  hideBackfillPrecheckBox();
+  const statusEl = document.getElementById('backfillStatusText');
+  statusEl.style.color = 'var(--muted)';
+  statusEl.textContent = '已取消本次补录';
+}
+
+async function confirmProceedBackfill() {
+  if (!pendingBackfillBody) return;
+  const body = pendingBackfillBody;
+  pendingBackfillBody = null;
+  hideBackfillPrecheckBox();
+  await submitManualBackfill(body);
+}
+
+function renderBackfillPrecheckWarning(pre, body) {
+  const box = document.getElementById('bfPrecheckBox');
+  const already = Array.isArray(pre.already_in_main) ? pre.already_in_main : [];
+  const cands = Array.isArray(pre.suspected_duplicates) ? pre.suspected_duplicates : [];
+  const headInfo = `
+    <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">
+      ⚠️ 零 GPU 预检提醒：主库中可能已收录相同场次（尚未占用 GPU，请确认后再决定是否补录）
+    </div>
+    <div style="font-size:12.5px;margin-bottom:6px;">
+      待补录视频：<b>${esc(pre.up_name)}</b> ·
+      <a class="link-btn" href="${esc(pre.video_url)}" target="_blank" rel="noopener noreferrer">${esc(pre.bvid)} ↗</a>
+      （投稿日期 ${esc(pre.pub_date)} · ${pre.pages_selected.length} 分 P · ${esc(formatDurationZh(pre.duration_sec))} · 投稿者 ${esc(pre.raw_up_name || '-')}）
+      <br/>标题：${esc(pre.title)}
+    </div>
+  `;
+
+  let alreadyHtml = '';
+  if (already.length && !body.force) {
+    const pgList = already.map(x => `P${x.page}(${x.line_count}句)`).join('、');
+    alreadyHtml = `
+      <div class="bf-cand-item" style="border-color:#fca5a5;background:#fef2f2;">
+        <b style="color:#b91c1c;">同 BV 已在主库中存在：</b>${esc(pgList)}。若未勾选「强制重录」，已有分 P 会被自动跳过。
+      </div>
+    `;
+  }
+
+  let candHtml = '';
+  if (cands.length) {
+    candHtml = `<div style="margin-top:6px;font-weight:600;">主库中同成员相近日期/时长场次（共 ${cands.length} 条）：</div>` +
+      cands.map(c => {
+        const badge = c.severity === 'high'
+          ? '<span class="badge" style="background:#fee2e2;color:#b91c1c;">高度疑似重复</span>'
+          : '<span class="badge" style="background:#fef3c7;color:#92400e;">日期/标题相近</span>';
+        const reasons = (c.reasons || []).join(' · ');
+        return `
+          <div class="bf-cand-item">
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:3px;">
+              ${badge}
+              <a class="link-btn" style="font-weight:600;padding:0;" href="${esc(c.video_url)}" target="_blank" rel="noopener noreferrer">${esc(c.bvid)} ↗</a>
+              <span>日期 ${esc(c.pub_date)}</span>
+              <span>· ${c.page_count} 分 P · ${esc(formatDurationZh(c.total_duration_sec))} · ${Number(c.total_lines || 0).toLocaleString()} 句字幕</span>
+              ${reasons ? `<span style="color:#b45309;">（${esc(reasons)}）</span>` : ''}
+            </div>
+            <div style="color:var(--text);">${esc(c.title)}</div>
+          </div>
+        `;
+      }).join('');
+  }
+
+  box.innerHTML = `
+    ${headInfo}
+    ${alreadyHtml}
+    ${candHtml}
+    <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+      <button class="btn sec sm" onclick="cancelBackfillPrecheck()">取消（不补录）</button>
+      <button class="btn ok sm" onclick="confirmProceedBackfill()">仍执意补录（走隔离暂存 + FTS5 查重）</button>
+      <span style="font-size:11.5px;color:#92400e;">继续后将仅在独立暂存库转录，转录完还会自动执行主库 FTS5 文本重合拦截，绝不直接污染主库。</span>
+    </div>
+  `;
+  box.classList.remove('hidden');
+}
+
+function renderBackfillProgress(st) {
+  const wrap = document.getElementById('bfProgressWrap');
+  const labelEl = document.getElementById('bfStageLabel');
+  const pctEl = document.getElementById('bfProgressPct');
+  const fillEl = document.getElementById('bfProgressFill');
+  if (!wrap || !labelEl || !pctEl || !fillEl) return;
+
+  const stage = st.stage || 'idle';
+  const pct = Math.max(0, Math.min(100, Number(st.progress || 0)));
+  if (!st.running && (stage === 'idle' || stage === 'discarded')) {
+    wrap.classList.add('hidden');
+    return;
+  }
+
+  wrap.classList.remove('hidden');
+  labelEl.textContent = st.stage_label || (st.running ? '补录执行中...' : '已完成');
+  pctEl.textContent = `${pct}%`;
+  fillEl.style.width = `${pct}%`;
+  fillEl.className = 'bf-progress-fill';
+  if (stage === 'done') fillEl.classList.add('is-ok');
+  else if (stage === 'blocked_duplicate') fillEl.classList.add('is-warn');
+  else if (stage === 'failed') fillEl.classList.add('is-err');
+}
+
+function renderBackfillDuplicateCard(st) {
+  const box = document.getElementById('bfDuplicateBox');
+  if (!box) return;
+  const rep = st.duplicate_report;
+  if (st.running || st.stage !== 'blocked_duplicate' || !rep || !rep.best_match) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+
+  const best = rep.best_match;
+  const pct = Math.round(Number(rep.overlap_ratio || 0) * 100);
+  const pairs = Array.isArray(rep.sample_pairs) ? rep.sample_pairs : [];
+  const rowsHtml = pairs.map(p => `
+    <tr>
+      <td><span class="badge time">P${p.staged_page} ${esc(p.staged_start_hms)}</span><div style="margin-top:3px;">${esc(p.staged_content)}</div></td>
+      <td><span class="badge time">P${p.main_page} ${esc(p.main_start_hms)}</span><div style="margin-top:3px;">${esc(p.main_content)}</div></td>
+    </tr>
+  `).join('');
+
+  box.innerHTML = `
+    <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">
+      🛑 FTS5 内容查重拦截：暂存转录内容与主库已有场次高度重合（已暂停声纹与入库）
+    </div>
+    <div style="font-size:12.5px;">
+      命中主库场次：<a class="link-btn" style="font-weight:700;padding:0;" href="${esc(best.video_url)}" target="_blank" rel="noopener noreferrer">${esc(best.bvid)} ↗</a>
+      （日期 ${esc(best.pub_date || '-')} · ${esc(best.title || '无标题')}）
+      <br/>
+      重合统计：抽样 <b>${rep.total_samples}</b> 句中命中 <b>${rep.matched_samples}</b> 句（重合率 <b>${pct}%</b>，时间轴一致命中 <b>${best.time_consistent_hits}</b> 句，中位偏移 ${best.median_offset_sec}s）
+    </div>
+    ${pairs.length ? `
+      <table class="bf-dup-table">
+        <thead>
+          <tr>
+            <th style="width:50%;">暂存新视频 (${esc(st.bvid || '')})</th>
+            <th style="width:50%;">主库已有场次 (${esc(best.bvid)})</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    ` : ''}
+    <div style="font-size:11.5px;color:#9a3412;margin-top:8px;">
+      当前中间结果仅保存在独立暂存库 <code>data/manual_backfill_staging.db</code>，本地主库与云端公网均完全未受影响。
+    </div>
+    <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+      <button class="btn danger sm" id="bfDiscardBtn" onclick="resolveBackfillDuplicate('discard')">放弃并清理暂存（推荐）</button>
+      <button class="btn ok sm" id="bfCommitBtn" onclick="resolveBackfillDuplicate('commit')">仍强制入库（免重跑转录）</button>
+    </div>
+  `;
+  box.classList.remove('hidden');
+}
+
+async function resolveBackfillDuplicate(action) {
+  if (action === 'commit') {
+    if (!window.confirm('确认忽略查重拦截、将该视频强行合入本地主库？\n（将直接复用暂存库已转录字幕，跳过 Qwen3 直接执行声纹打分、词表纠错与原子合入）')) {
+      return;
+    }
+  }
+  const dBtn = document.getElementById('bfDiscardBtn');
+  const cBtn = document.getElementById('bfCommitBtn');
+  if (dBtn) dBtn.disabled = true;
+  if (cBtn) cBtn.disabled = true;
+
+  try {
+    const r = await fetch('/api/v1/admin/videos/backfill/resolve', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ action, bvid: lastBackfillBvid || null })
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      if (dBtn) dBtn.disabled = false;
+      if (cBtn) cBtn.disabled = false;
+      showToast(data.detail || '提交人工裁决失败', true);
+      return;
+    }
+    if (action === 'discard') {
+      showToast(`已放弃 ${data.bvid || ''} 并清理暂存库（主库零改动）✓`);
+      await pollBackfillStatus();
+    } else {
+      showToast(`已启动免重跑转录强行入库：${data.bvid || ''}（声纹打分 + 纠错 + 原子合入）`);
+      await pollBackfillStatus();
+      if (backfillTimer) clearInterval(backfillTimer);
+      backfillTimer = setInterval(pollBackfillStatus, 2000);
+    }
+  } catch (err) {
+    if (dBtn) dBtn.disabled = false;
+    if (cBtn) cBtn.disabled = false;
+    showToast('请求裁决接口失败', true);
+  }
+}
+
+async function submitManualBackfill(body) {
+  const btn = document.getElementById('startBackfillBtn');
+  const statusEl = document.getElementById('backfillStatusText');
+  const jumpBtn = document.getElementById('backfillJumpBtn');
+  btn.disabled = true;
+  jumpBtn.classList.add('hidden');
+  statusEl.style.color = 'var(--primary)';
+  statusEl.textContent = body.register_only ? '正在拉取视频元信息并登记...' : '正在启动隔离暂存单视频补录流水线...';
+
+  try {
+    const r = await fetch('/api/v1/admin/videos/backfill', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      btn.disabled = false;
+      statusEl.style.color = 'var(--danger)';
+      statusEl.textContent = `启动失败：${data.detail || r.status}`;
+      showToast(data.detail || '启动主动补录失败', true);
+      return;
+    }
+
+    if (body.register_only) {
+      btn.disabled = false;
+      lastBackfillBvid = data.bvid || '';
+      statusEl.style.color = 'var(--ok)';
+      statusEl.textContent = `登记完成：${data.up_name} ${data.bvid}（投稿日期 ${data.pub_date}，新登记 ${data.parts_registered} 分 P / 跳过 ${data.parts_skipped}）`;
+      document.getElementById('backfillLog').textContent = JSON.stringify(data, null, 2);
+      showToast(`已登记 ${data.bvid} 为待转录（未占用 GPU）✓`);
+      await loadStats();
+      return;
+    }
+
+    lastBackfillBvid = data.bvid || '';
+    showToast(`已启动后台主动补录：${data.bvid}（隔离暂存库执行，下方可看进度条与实时日志）`);
+    await pollBackfillStatus();
+    if (backfillTimer) clearInterval(backfillTimer);
+    backfillTimer = setInterval(pollBackfillStatus, 2000);
+  } catch (err) {
+    btn.disabled = false;
+    statusEl.style.color = 'var(--danger)';
+    statusEl.textContent = `请求异常：${err.message || err}`;
+    showToast('请求主动补录接口失败', true);
+  }
+}
+
 async function startManualBackfill() {
   const video = document.getElementById('bfVideo').value.trim();
   if (!video) { showToast('请先输入 B 站 BV 号或视频链接', true); return; }
@@ -2779,50 +3088,59 @@ async function startManualBackfill() {
     force: document.getElementById('bfForce').checked
   };
 
+  pendingBackfillBody = null;
+  hideBackfillPrecheckBox();
+
+  if (registerOnly) {
+    await submitManualBackfill(body);
+    return;
+  }
+
+  // UX 方案 A：点击即自动做零 GPU 预检；无嫌疑直接起跑，有嫌疑则展开警告卡确认
   const btn = document.getElementById('startBackfillBtn');
   const statusEl = document.getElementById('backfillStatusText');
   const jumpBtn = document.getElementById('backfillJumpBtn');
   btn.disabled = true;
   jumpBtn.classList.add('hidden');
   statusEl.style.color = 'var(--primary)';
-  statusEl.textContent = registerOnly ? '正在拉取视频元信息并登记...' : '正在启动单视频补录流水线...';
+  statusEl.textContent = '正在执行零 GPU 元信息预检与主库查重...';
 
   try {
-    const r = await fetch('/api/v1/admin/videos/backfill', {
+    const pr = await fetch('/api/v1/admin/videos/backfill/precheck', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(body)
+      body: JSON.stringify({
+        video: body.video,
+        up_name: body.up_name,
+        pages: body.pages,
+        pub_date: body.pub_date
+      })
     });
-    const data = await r.json();
-    if (!r.ok) {
+    const pre = await pr.json();
+    if (!pr.ok) {
       btn.disabled = false;
       statusEl.style.color = 'var(--danger)';
-      statusEl.textContent = `启动失败：${data.detail || r.status}`;
-      showToast(data.detail || '启动主动补录失败', true);
+      statusEl.textContent = `预检失败：${pre.detail || pr.status}`;
+      showToast(pre.detail || '查重预检失败', true);
       return;
     }
 
-    if (registerOnly) {
+    const needWarn = Boolean(pre.has_suspected_duplicate) || (Boolean(pre.has_already_in_main) && !body.force);
+    if (needWarn) {
       btn.disabled = false;
-      lastBackfillBvid = data.bvid || '';
-      statusEl.style.color = 'var(--ok)';
-      statusEl.textContent = `登记完成：${data.up_name} ${data.bvid}（投稿日期 ${data.pub_date}，新登记 ${data.parts_registered} 分 P / 跳过 ${data.parts_skipped}）`;
-      document.getElementById('backfillLog').textContent = JSON.stringify(data, null, 2);
-      showToast(`已登记 ${data.bvid} 为待转录（未占用 GPU）✓`);
-      await loadStats();
+      pendingBackfillBody = body;
+      statusEl.style.color = 'var(--warn)';
+      statusEl.textContent = '预检发现主库疑似重复场次，请先确认下方提示';
+      renderBackfillPrecheckWarning(pre, body);
       return;
     }
 
-    lastBackfillBvid = data.bvid || '';
-    showToast(`已启动后台主动补录：${data.bvid}（正在占用 GPU，可下方查看实时日志）`);
-    await pollBackfillStatus();
-    if (backfillTimer) clearInterval(backfillTimer);
-    backfillTimer = setInterval(pollBackfillStatus, 2500);
+    await submitManualBackfill(body);
   } catch (err) {
     btn.disabled = false;
     statusEl.style.color = 'var(--danger)';
-    statusEl.textContent = `请求异常：${err.message || err}`;
-    showToast('请求主动补录接口失败', true);
+    statusEl.textContent = `预检请求异常：${err.message || err}`;
+    showToast('请求查重预检接口失败', true);
   }
 }
 
@@ -2837,22 +3155,33 @@ async function pollBackfillStatus() {
     const logBox = document.getElementById('backfillLog');
 
     btn.disabled = Boolean(st.running);
+    if (st.bvid) lastBackfillBvid = st.bvid;
     if (st.logs && st.logs.length) {
       logBox.textContent = st.logs.join('\n');
       logBox.scrollTop = logBox.scrollHeight;
     }
 
+    renderBackfillProgress(st);
+    renderBackfillDuplicateCard(st);
+
     if (st.running) {
       statusEl.style.color = 'var(--primary)';
-      statusEl.textContent = `补录进行中（${st.bvid || '...'}，正在占用 GPU 执行转录与声纹）`;
+      statusEl.textContent = `${st.stage_label || '补录进行中...'}（${Number(st.progress || 0)}%）`;
       jumpBtn.classList.add('hidden');
-      if (!backfillTimer) backfillTimer = setInterval(pollBackfillStatus, 2500);
+      if (!backfillTimer) backfillTimer = setInterval(pollBackfillStatus, 2000);
       return;
     }
 
     if (backfillTimer) {
       clearInterval(backfillTimer);
       backfillTimer = null;
+    }
+
+    if (st.stage === 'blocked_duplicate') {
+      statusEl.style.color = 'var(--warn)';
+      statusEl.textContent = `查重已拦截（${st.bvid || ''}）：请查看下方查重报告卡决定放弃或强行入库`;
+      jumpBtn.classList.add('hidden');
+      return;
     }
 
     if (st.last_error) {
@@ -2866,8 +3195,12 @@ async function pollBackfillStatus() {
       const totalLines = parts.reduce((acc, p) => acc + Number(p.line_count || 0), 0);
       if (res.status === 'ok') {
         statusEl.style.color = 'var(--ok)';
-        statusEl.textContent = `补录完成：${res.up_name} ${res.bvid}（投稿日期 ${res.pub_date}，${parts.length} 分 P / ${totalLines.toLocaleString()} 条字幕，${st.last_finished_at || ''}）`;
+        statusEl.textContent = `补录完成：${res.up_name} ${res.bvid}（${res.pub_date}，${parts.length} 分 P / ${totalLines.toLocaleString()} 条字幕，${st.last_finished_at || ''}）· 已入本地主库，今晚 21:00 自动热同步上云（或手动跑 sync_to_cloud.ps1 -SyncOnly）`;
         if (lastBackfillBvid) jumpBtn.classList.remove('hidden');
+      } else if (res.status === 'discarded') {
+        statusEl.style.color = 'var(--muted)';
+        statusEl.textContent = `已放弃补录并清理暂存：${res.bvid || ''}（主库零改动，${st.last_finished_at || ''}）`;
+        jumpBtn.classList.add('hidden');
       } else {
         statusEl.style.color = 'var(--danger)';
         statusEl.textContent = `补录结束但有异常（status=${res.status}）：${res.error || '请查看上方日志'}`;

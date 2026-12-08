@@ -17,7 +17,12 @@ from .bilibili_client import BilibiliClient
 from .config import load_config, save_cookie_to_env
 from .db import CorpusDB
 from .ingest import ingest_bvids, ingest_from_up, ingest_local_file, seed_demo_data
-from .manual_backfill import backfill_manual_video
+from .manual_backfill import (
+    backfill_manual_video,
+    extract_bvid,
+    precheck_manual_video,
+    resolve_staged_backfill,
+)
 from .normalizer import run_corpus_normalization
 from .search import SearchQuery, SearchService
 from .sync_delta import apply_delta, build_manifest, export_delta
@@ -137,11 +142,40 @@ def cmd_ingest_bvid(args: argparse.Namespace) -> int:
 
 
 def cmd_backfill_video(args: argparse.Namespace) -> int:
-    """主动补录单个视频（支持民间录播/未进官方回放列表的视频，按投稿时间插入转录库）."""
+    """主动补录单个视频（支持民间录播/未进官方回放列表的视频，隔离暂存+两层查重保护）."""
     cfg = load_config(db_path=args.db, cookie=args.cookie)
     db = CorpusDB(cfg.db_path)
     pages = [int(p) for p in args.pages.split(",") if p.strip()] if args.pages else None
     try:
+        if args.resolve_staged:
+            bvid = extract_bvid(args.video)
+            res = resolve_staged_backfill(
+                db,
+                cfg,
+                bvid,
+                action=args.resolve_staged,
+                pages_filter=pages,
+                skip_voiceprint=args.skip_voiceprint,
+                skip_normalize=args.skip_normalize,
+                skip_optimize=args.skip_optimize,
+                force=args.force,
+                progress_cb=lambda m: print(m, flush=True),
+            )
+            _print_json(res)
+            return 0 if res.get("status") in ("ok", "discarded") else 1
+
+        if args.precheck_only:
+            res = precheck_manual_video(
+                db,
+                cfg,
+                args.video,
+                up_name=args.up,
+                pages_filter=pages,
+                pub_date_override=args.pub_date,
+            )
+            _print_json(res)
+            return 0
+
         res = backfill_manual_video(
             db,
             cfg,
@@ -152,6 +186,7 @@ def cmd_backfill_video(args: argparse.Namespace) -> int:
             title_override=args.title,
             note=args.note or "",
             register_only=args.register_only,
+            skip_dedup=args.skip_dedup,
             skip_voiceprint=args.skip_voiceprint,
             skip_normalize=args.skip_normalize,
             skip_optimize=args.skip_optimize,
@@ -162,6 +197,16 @@ def cmd_backfill_video(args: argparse.Namespace) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
     _print_json(res)
+    if res.get("status") == "duplicate_blocked":
+        bvid = res.get("bvid", args.video)
+        print(
+            f"\n[BLOCKED] 查重拦截：暂存库结果未写入主库。确认放弃请运行："
+            f"\n  python run.py backfill-video {bvid} --resolve-staged discard"
+            f"\n确认免重跑转录强行入库请运行："
+            f"\n  python run.py backfill-video {bvid} --resolve-staged commit",
+            file=sys.stderr,
+        )
+        return 3
     return 0 if res.get("status") == "ok" else 1
 
 
@@ -485,6 +530,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_bfv.add_argument("--title", default=None, help="可选：自定义标题（默认使用 B 站原标题）")
     p_bfv.add_argument("--note", default="", help="可选：补录备注（写入 extra_meta.backfill_note）")
     p_bfv.add_argument("--register-only", action="store_true", help="仅按投稿时间登记为 pending，不立即跑 GPU 转录")
+    p_bfv.add_argument("--precheck-only", action="store_true", help="仅执行第一层零 GPU 元信息查重预检（不写库、不占 GPU）")
+    p_bfv.add_argument("--skip-dedup", action="store_true", help="跳过转录后主库 FTS5 文本重合查重门禁")
+    p_bfv.add_argument(
+        "--resolve-staged",
+        choices=["commit", "discard"],
+        default=None,
+        help="裁决被 FTS5 查重拦截在暂存库的补录任务：discard=放弃并清理暂存 / commit=免重跑转录强行入库",
+    )
     p_bfv.add_argument("--skip-voiceprint", action="store_true", help="转录后跳过声纹打分")
     p_bfv.add_argument("--skip-normalize", action="store_true", help="转录后跳过专有名词纠错")
     p_bfv.add_argument("--skip-optimize", action="store_true", help="完成后跳过 FTS5 索引优化")
