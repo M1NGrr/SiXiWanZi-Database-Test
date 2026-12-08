@@ -116,6 +116,35 @@ function Get-CacheStats {
     return (($raw -join "`n") | ConvertFrom-Json)
 }
 
+function Invoke-StagingCmd([string[]]$SubArgs) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $MainPy
+    $argList = @("-m", "sixiwanzi_corpus.incremental_staging", "--cache-db", $CacheDbPath) + $SubArgs
+    $psi.Arguments = (($argList | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join " ")
+    $psi.WorkingDirectory = $Root
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $outText = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    $errText = $errTask.GetAwaiter().GetResult()
+    if ($errText -and $errText.Trim()) {
+        $normErr = ($errText -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+        [System.IO.File]::AppendAllText($LogFile, $normErr, [System.Text.UTF8Encoding]::new($false))
+    }
+    return @{ ExitCode = [int]$proc.ExitCode; StdOut = $outText }
+}
+
 function Get-CloudHostConfigured {
     if (-not (Test-Path $CloudEnvFile)) { return "" }
     $hostVal = ""
@@ -217,12 +246,13 @@ try {
     Write-Log "开始两段式增量自动同步 (limit=$Limit, cache_db=$CacheDbPath)"
 
     # ── 阶段 1：轻检查（零 GPU，仅把新分 P 登记到隔离缓存库） ──
-    $stageStdOut = & $MainPy -m sixiwanzi_corpus.incremental_staging --cache-db $CacheDbPath stage --limit $Limit 2>> $LogFile
-    $stageExit = $LASTEXITCODE
+    $stageRun = Invoke-StagingCmd @("stage", "--limit", "$Limit")
+    $stageStdOut = $stageRun.StdOut
+    $stageExit = $stageRun.ExitCode
     $stageInfo = $null
     try {
-        if ($stageStdOut) {
-            $stageInfo = (($stageStdOut -join "`n") | ConvertFrom-Json)
+        if ($stageStdOut -and $stageStdOut.Trim()) {
+            $stageInfo = ($stageStdOut | ConvertFrom-Json)
         }
     } catch {
         Write-Log "[ERROR] 解析阶段 1 输出 JSON 失败: $($_.Exception.Message)"
@@ -336,9 +366,9 @@ try {
                     if ([int]$postPauseQueue.ready_to_commit_ok_parts -gt 0) {
                         & $MainPy run.py --db $CacheDbPath normalize-corpus 2>&1 | Out-Null
                     }
-                    $cRaw = & $MainPy -m sixiwanzi_corpus.incremental_staging --cache-db $CacheDbPath commit 2>> $LogFile
-                    if ($LASTEXITCODE -eq 0 -and $cRaw) {
-                        $cInfo = (($cRaw -join "`n") | ConvertFrom-Json)
+                    $cRun = Invoke-StagingCmd @("commit")
+                    if ($cRun.ExitCode -eq 0 -and $cRun.StdOut -and $cRun.StdOut.Trim()) {
+                        $cInfo = ($cRun.StdOut | ConvertFrom-Json)
                         if ([int]$cInfo.committed_ok_parts -gt 0) {
                             $committedMsg = "（已顺手合入已完工分 P $($cInfo.committed_ok_parts) 个）"
                         }
@@ -370,11 +400,12 @@ try {
     $commitExit = 0
     if ($preCommitQueue -and $preCommitQueue.has_commit_work) {
         Write-Log "==> [3] 严格门禁原子合入主库..."
-        $commitRaw = & $MainPy -m sixiwanzi_corpus.incremental_staging --cache-db $CacheDbPath commit 2>> $LogFile
-        $commitExit = $LASTEXITCODE
+        $commitRun = Invoke-StagingCmd @("commit")
+        $commitRaw = $commitRun.StdOut
+        $commitExit = $commitRun.ExitCode
         try {
-            if ($commitRaw) {
-                $commitInfo = (($commitRaw -join "`n") | ConvertFrom-Json)
+            if ($commitRaw -and $commitRaw.Trim()) {
+                $commitInfo = ($commitRaw | ConvertFrom-Json)
             }
         } catch {
             Write-Log "[ERROR] 解析合入结果 JSON 失败: $($_.Exception.Message)"
