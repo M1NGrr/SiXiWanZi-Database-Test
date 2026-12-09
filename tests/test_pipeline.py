@@ -385,6 +385,41 @@ def test_incremental_delta_sync_and_live_stats(tmp_path: Path) -> None:
     # 4. 再次导出增量应为 0 变动
     exp2 = export_delta(local_db, build_manifest(cloud_db), delta_file)
     assert exp2["parts_changed"] == 0
+    assert exp2["parts_total_changed"] == 0
+    assert exp2["parts_remaining"] == 0
+
+    # 5. 分批导出（max_parts=1）防低配云主机超大包 OOM：连续两批应完全收敛
+    for idx, bvid in enumerate(("BV1CHUNK0001", "BV1CHUNK0002"), start=1):
+        local_db.save_video_and_subtitles(
+            VideoRecord(bvid=bvid, page=1, up_name="沐霂", pub_date="2026-11-29", subtitle_status="ok"),
+            [
+                SubtitleRow(
+                    up_name="沐霂",
+                    bvid=bvid,
+                    page=1,
+                    pub_date="2026-11-29",
+                    start_sec=1.0,
+                    end_sec=3.0,
+                    content=f"分批同步测试第{idx}场",
+                )
+            ],
+        )
+
+    chunk1 = export_delta(local_db, build_manifest(cloud_db), delta_file, max_parts=1)
+    assert chunk1["parts_changed"] == 1
+    assert chunk1["parts_total_changed"] == 2
+    assert chunk1["parts_remaining"] == 1
+    assert apply_delta(cloud_db, delta_file)["parts_applied"] == 1
+
+    chunk2 = export_delta(local_db, build_manifest(cloud_db), delta_file, max_parts=1)
+    assert chunk2["parts_changed"] == 1
+    assert chunk2["parts_total_changed"] == 1
+    assert chunk2["parts_remaining"] == 0
+    assert apply_delta(cloud_db, delta_file)["parts_applied"] == 1
+
+    chunk3 = export_delta(local_db, build_manifest(cloud_db), delta_file, max_parts=1)
+    assert chunk3["parts_changed"] == 0
+    assert chunk3["parts_remaining"] == 0
 
 
 def test_voiceprint_classification_host_only_search_migration_and_sync(tmp_path: Path) -> None:

@@ -453,7 +453,7 @@ def cmd_export_delta(args: argparse.Namespace) -> int:
             raw = rm_path.read_text(encoding="utf-8").strip()
             if raw:
                 remote_manifest = json.loads(raw)
-    res = export_delta(db, remote_manifest, args.out)
+    res = export_delta(db, remote_manifest, args.out, max_parts=args.max_parts)
     _print_json(res)
     return 0
 
@@ -661,6 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_edelta = sub.add_parser("export-delta", help="对比云端清单，仅导出新增或变动的分 P 增量补丁包")
     p_edelta.add_argument("--remote-manifest", required=True, help="从云端拉取的 manifest JSON 文件路径")
     p_edelta.add_argument("--out", required=True, help="输出增量补丁路径（.json.gz）")
+    p_edelta.add_argument("--max-parts", type=int, default=0, help="单包最多导出分 P 数（0=不限，批量同步建议 200 防低配云主机 OOM）")
     p_edelta.set_defaults(func=cmd_export_delta)
 
     p_adelta = sub.add_parser("apply-delta", help="在云端 SQLite WAL 模式下热应用增量补丁包（零停服）")

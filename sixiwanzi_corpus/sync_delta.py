@@ -84,8 +84,13 @@ def export_delta(
     db: CorpusDB,
     remote_manifest: Dict[str, Dict[str, Any]],
     out_path: str | Path,
+    *,
+    max_parts: int = 0,
 ) -> Dict[str, Any]:
-    """对比本地库与云端清单，仅导出新增或有改动的分 P 及其字幕到 gzip JSON 补丁包."""
+    """对比本地库与云端清单，仅导出新增或有改动的分 P 及其字幕到 gzip JSON 补丁包.
+
+    max_parts > 0 时分批导出（防止超大批量清洗后单包 JSON 在低配云主机上反序列化 OOM）。
+    """
     local_manifest = build_manifest(db)
     changed_keys: List[Tuple[str, int]] = []
     new_parts = 0
@@ -102,13 +107,16 @@ def export_delta(
                 updated_parts += 1
 
     changed_keys.sort()
+    total_changed = len(changed_keys)
+    batch_keys = changed_keys[: int(max_parts)] if max_parts and max_parts > 0 else changed_keys
+    parts_remaining = max(0, total_changed - len(batch_keys))
     parts_payload: List[Dict[str, Any]] = []
     total_subtitles = 0
 
-    if changed_keys:
+    if batch_keys:
         cols_sql = ", ".join(VIDEO_COLS)
         with db.session() as conn:
-            for bvid, page in changed_keys:
+            for bvid, page in batch_keys:
                 vrow = conn.execute(
                     f"SELECT {cols_sql} FROM videos WHERE bvid = ? AND page = ?",
                     (bvid, page),
@@ -170,6 +178,8 @@ def export_delta(
         "local_parts": len(local_manifest),
         "remote_parts": len(remote_manifest),
         "parts_changed": len(parts_payload),
+        "parts_total_changed": total_changed,
+        "parts_remaining": parts_remaining,
         "parts_new": new_parts,
         "parts_updated": updated_parts,
         "subtitles_exported": total_subtitles,
