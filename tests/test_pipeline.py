@@ -2120,13 +2120,16 @@ def test_admin_resegment_merge_split_delete_revert_and_guards(tmp_path: Path) ->
 
 
 def test_ast_song_filter_intervals_edge_protection_vad_trim_and_db_clean(tmp_path: Path) -> None:
+    import json
     from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
     from sixiwanzi_corpus.song_filter import (
         detect_music_song_intervals,
         filter_vad_chunks_by_song_intervals,
         is_hotword_leak_text,
+        merge_song_intervals_into_extra_meta,
         should_filter_subtitle,
     )
+    from sixiwanzi_corpus.sync_delta import apply_delta, build_manifest, export_delta
 
     # 1. 构造 2.5s 步长 AST 概率曲线：
     #    0~35s 带响 BGM 正常说话（mu=0.79, sp=0.72 -> 不得误判）
@@ -2180,12 +2183,19 @@ def test_ast_song_filter_intervals_edge_protection_vad_trim_and_db_clean(tmp_pat
     assert is_hotword_leak_text("虚拟区 SC 电池 弹幕 虚环") is True
     assert is_hotword_leak_text("今天我们聊聊虚环测试和弹幕互动") is False
 
-    # 5. 数据库单事务物理清理 + content_locked 强保护 + FTS5 同步
+    # 5. 数据库单事务物理清理 + content_locked 强保护 + extra_meta.song_intervals 持久化 + FTS5 同步
     db_file = tmp_path / "song_clean.db"
     db = CorpusDB(db_file)
     db.init_db()
     db.save_video_and_subtitles(
-        VideoRecord(bvid="BV1SONG000001", page=1, up_name="沐霂", pub_date="2026-12-08", subtitle_status="ok"),
+        VideoRecord(
+            bvid="BV1SONG000001",
+            page=1,
+            up_name="沐霂",
+            pub_date="2026-12-08",
+            subtitle_status="ok",
+            extra_meta={"aid": 987654, "desc_snippet": "原简介保留"},
+        ),
         [
             SubtitleRow(up_name="沐霂", bvid="BV1SONG000001", page=1, pub_date="2026-12-08", start_sec=10.0, end_sec=15.0, content="正常杂谈聊天内容"),
             SubtitleRow(up_name="沐霂", bvid="BV1SONG000001", page=1, pub_date="2026-12-08", start_sec=50.0, end_sec=55.0, content="外语舞曲歌词刷屏"),
@@ -2196,12 +2206,38 @@ def test_ast_song_filter_intervals_edge_protection_vad_trim_and_db_clean(tmp_pat
         rows = conn.execute("SELECT id, start_sec FROM subtitles ORDER BY start_sec").fetchall()
         conn.execute("UPDATE subtitles SET content_locked = 1 WHERE id = ?", (int(rows[2]["id"]),))
 
-    res = db.apply_part_song_filter("BV1SONG000001", 1, [int(rows[1]["id"]), int(rows[2]["id"])], status="done")
+    res = db.apply_part_song_filter(
+        "BV1SONG000001",
+        1,
+        [int(rows[1]["id"]), int(rows[2]["id"])],
+        status="done",
+        song_intervals=intervals,
+    )
     assert res["deleted"] == 1
     assert res["remaining"] == 2
     vid = db.get_video("BV1SONG000001", 1)
     assert vid["song_filter_status"] == "done"
     assert vid["line_count"] == 2
+    meta = json.loads(vid["extra_meta"])
+    assert meta["aid"] == 987654
+    assert meta["desc_snippet"] == "原简介保留"
+    assert len(meta["song_intervals"]) == 1
+    assert meta["song_intervals"][0]["start_sec"] == 39.5
+    assert meta["song_intervals"][0]["end_sec"] == 80.5
+    assert meta["song_intervals"][0]["kind"] == "song"
+
+    # 5b. 无歌曲场次也应显式写入 "song_intervals": []，且经 sync_delta 完整透传到云端
+    merged_empty = json.loads(merge_song_intervals_into_extra_meta('{"aid":111}', []))
+    assert merged_empty == {"aid": 111, "song_intervals": []}
+
+    cloud_db = CorpusDB(tmp_path / "song_cloud.db")
+    cloud_db.init_db()
+    delta_file = tmp_path / "song_delta.json.gz"
+    export_delta(db, build_manifest(cloud_db), delta_file)
+    apply_delta(cloud_db, delta_file)
+    cloud_meta = json.loads(cloud_db.get_video("BV1SONG000001", 1)["extra_meta"])
+    assert cloud_meta["song_intervals"] == meta["song_intervals"]
+
     svc = SearchService(db)
     assert svc.search(SearchQuery(q="外语舞曲歌词刷屏", fuzzy=False))["pagination"]["total"] == 0
     assert svc.search(SearchQuery(q="人工锁定歌词保留", fuzzy=False))["pagination"]["total"] == 1

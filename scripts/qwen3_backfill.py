@@ -40,6 +40,7 @@ from sixiwanzi_corpus.song_filter import (
     DEFAULT_AST_MODEL_DIR,
     filter_vad_chunks_by_song_intervals,
     is_hotword_leak_text,
+    merge_song_intervals_into_extra_meta,
     should_filter_subtitle,
 )
 
@@ -889,6 +890,12 @@ def run_backfill(
                 except Exception:
                     pass
 
+            merged_extra_meta = (
+                merge_song_intervals_into_extra_meta(item.get("extra_meta"), song_intervals)
+                if song_detector is not None
+                else str(item.get("extra_meta") or "{}")
+            )
+
             if not sub_rows:
                 if old_lines == 0:
                     with db.session() as conn:
@@ -897,10 +904,17 @@ def run_backfill(
                             UPDATE videos
                                SET subtitle_lan = ?, subtitle_status = 'asr_empty',
                                    song_filter_status = ?,
+                                   extra_meta = ?,
                                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
                              WHERE bvid = ? AND page = ?
                             """,
-                            (QWEN3_LAN_TAG, "done" if song_detector is not None else "none", b, p),
+                            (
+                                QWEN3_LAN_TAG,
+                                "done" if song_detector is not None else "none",
+                                merged_extra_meta,
+                                b,
+                                p,
+                            ),
                         )
                 kept_existing += 1
                 emit(f"[{idx}/{len(filtered_targets)}] [EMPTY] {up} {b} P{p} 无有效人声 (prep={msg['prep_sec']}s, song_skip={song_skipped_sec}s)")
@@ -924,7 +938,7 @@ def run_backfill(
                 is_visible=int(item.get("is_visible") if item.get("is_visible") is not None else 1),
                 voiceprint_status="none",
                 song_filter_status="done" if song_detector is not None else "none",
-                extra_meta=str(item.get("extra_meta") or "{}"),
+                extra_meta=merged_extra_meta,
             )
             ins, _ = db.save_video_and_subtitles(vid_rec, sub_rows, replace_existing=True)
             with db.session() as conn:

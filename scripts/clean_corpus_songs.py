@@ -380,7 +380,7 @@ def run_song_cleaning(
                 deleted_n = len(delete_ids)
                 rem_n = len(sub_rows) - deleted_n
             else:
-                res = db.apply_part_song_filter(b, p, delete_ids, status="done")
+                res = db.apply_part_song_filter(b, p, delete_ids, status="done", song_intervals=intervals)
                 deleted_n = int(res["deleted"])
                 rem_n = int(res["remaining"])
 

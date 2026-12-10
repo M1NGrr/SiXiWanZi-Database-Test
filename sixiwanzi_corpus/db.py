@@ -588,8 +588,9 @@ class CorpusDB:
         delete_ids: Sequence[int],
         *,
         status: str = "done",
+        song_intervals: Optional[Sequence[Any]] = None,
     ) -> Dict[str, Any]:
-        """单事务物理删除某分 P 命中纯音乐/歌曲的未锁定字幕，更新 line_count 与 song_filter_status."""
+        """单事务物理删除某分 P 命中纯音乐/歌曲的未锁定字幕，更新 line_count、song_filter_status 与可选的 extra_meta.song_intervals."""
         clean_ids = sorted({int(x) for x in delete_ids if int(x) > 0})
         deleted = 0
         with self.session() as conn:
@@ -611,26 +612,62 @@ class CorpusDB:
                     (bvid, int(page)),
                 ).fetchone()[0]
             )
+
+            merged_extra_meta: Optional[str] = None
+            if song_intervals is not None:
+                from .song_filter import merge_song_intervals_into_extra_meta
+
+                erow = conn.execute(
+                    "SELECT extra_meta FROM videos WHERE bvid = ? AND page = ?",
+                    (bvid, int(page)),
+                ).fetchone()
+                raw_extra = erow["extra_meta"] if erow else "{}"
+                merged_extra_meta = merge_song_intervals_into_extra_meta(raw_extra, song_intervals)
+
             if deleted > 0:
-                conn.execute(
-                    """
-                    UPDATE videos
-                       SET line_count = ?,
-                           song_filter_status = ?,
-                           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                     WHERE bvid = ? AND page = ?
-                    """,
-                    (remaining, status, bvid, int(page)),
-                )
+                if merged_extra_meta is not None:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                           SET line_count = ?,
+                               song_filter_status = ?,
+                               extra_meta = ?,
+                               updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                         WHERE bvid = ? AND page = ?
+                        """,
+                        (remaining, status, merged_extra_meta, bvid, int(page)),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                           SET line_count = ?,
+                               song_filter_status = ?,
+                               updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                         WHERE bvid = ? AND page = ?
+                        """,
+                        (remaining, status, bvid, int(page)),
+                    )
             else:
-                conn.execute(
-                    """
-                    UPDATE videos
-                       SET song_filter_status = ?
-                     WHERE bvid = ? AND page = ?
-                    """,
-                    (status, bvid, int(page)),
-                )
+                if merged_extra_meta is not None:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                           SET song_filter_status = ?,
+                               extra_meta = ?
+                         WHERE bvid = ? AND page = ?
+                        """,
+                        (status, merged_extra_meta, bvid, int(page)),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                           SET song_filter_status = ?
+                         WHERE bvid = ? AND page = ?
+                        """,
+                        (status, bvid, int(page)),
+                    )
         return {"bvid": bvid, "page": int(page), "deleted": deleted, "remaining": remaining, "status": status}
 
     @staticmethod

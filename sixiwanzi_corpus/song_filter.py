@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -200,6 +201,66 @@ def detect_music_song_intervals(
             )
         )
     return intervals
+
+
+def serialize_song_intervals(intervals: Sequence[Any]) -> List[Dict[str, Any]]:
+    """将 AST 检出的纯音乐/歌曲区间序列化为紧凑 JSON 列表（供持久化入 videos.extra_meta）."""
+    out: List[Dict[str, Any]] = []
+    for iv in intervals or ():
+        if isinstance(iv, SongInterval):
+            out.append(
+                {
+                    "start_sec": round(float(iv.start_sec), 2),
+                    "end_sec": round(float(iv.end_sec), 2),
+                    "kind": str(iv.kind or "instrumental"),
+                    "avg_singing": round(float(iv.avg_singing), 4),
+                    "avg_music": round(float(iv.avg_music), 4),
+                    "avg_speech": round(float(iv.avg_speech), 4),
+                }
+            )
+        elif isinstance(iv, dict):
+            out.append(
+                {
+                    "start_sec": round(float(iv.get("start_sec", 0.0)), 2),
+                    "end_sec": round(float(iv.get("end_sec", 0.0)), 2),
+                    "kind": str(iv.get("kind") or "instrumental"),
+                    "avg_singing": round(float(iv.get("avg_singing", 0.0)), 4),
+                    "avg_music": round(float(iv.get("avg_music", 0.0)), 4),
+                    "avg_speech": round(float(iv.get("avg_speech", 0.0)), 4),
+                }
+            )
+        elif isinstance(iv, (tuple, list)) and len(iv) >= 2:
+            out.append(
+                {
+                    "start_sec": round(float(iv[0]), 2),
+                    "end_sec": round(float(iv[1]), 2),
+                    "kind": str(iv[2]) if len(iv) > 2 and iv[2] else "instrumental",
+                }
+            )
+    return out
+
+
+def merge_song_intervals_into_extra_meta(
+    raw_extra_meta: Any,
+    intervals: Sequence[Any],
+) -> str:
+    """将 AST 检出区间无损合并写入 videos.extra_meta JSON（保留原有 aid / desc_snippet / ingest_origin 等字段）.
+
+    注：即便是 0 首歌曲也会写入 `"song_intervals": []`，用于与旧存量（无该键）明确区分。
+    """
+    meta: Dict[str, Any]
+    if isinstance(raw_extra_meta, dict):
+        meta = dict(raw_extra_meta)
+    elif isinstance(raw_extra_meta, str) and raw_extra_meta.strip():
+        try:
+            parsed = json.loads(raw_extra_meta)
+            meta = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            meta = {}
+    else:
+        meta = {}
+    meta["song_intervals"] = serialize_song_intervals(intervals)
+    return json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
 
 
 def subtitle_overlap_ratio(

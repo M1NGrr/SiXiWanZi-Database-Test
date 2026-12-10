@@ -200,7 +200,7 @@ Remove-Item -Recurse -Force -ErrorAction SilentlyContinue data\tmp_asr\qwen3_wav
 ### 5.3 底层 Qwen3-ASR 引擎直调（`scripts/qwen3_backfill.py`）
 
 - **项目位置**：`scripts/qwen3_backfill.py`（分句与对齐位于 `sixiwanzi_corpus/qwen_segmenter.py`，歌曲预过滤位于 `sixiwanzi_corpus/song_filter.py`）
-- **作用与内容**：独立执行本地 GPU `Qwen3-ASR-1.7B` + 向量化能量 VAD + **AudioSet AST 纯音乐/歌曲预过滤（`stride=2.5s, edge_trim=4.5s`，可加 `--no-song-filter` 关闭）** + `Qwen3-ForcedAligner-0.6B` 逐字时间戳对齐 + 停顿切句防拉伸；支持按成员动态裁剪热词、歌回/外语自适应语种，以及默认跳过含人工校对锁定（`content_locked=1`）的分 P。**适合单场测试或指定分 P 强制重录**。
+- **作用与内容**：独立执行本地 GPU `Qwen3-ASR-1.7B` + 向量化能量 VAD + **AudioSet AST 纯音乐/歌曲预过滤（`stride=2.5s, edge_trim=4.5s`，检出区间自动持久化到 `videos.extra_meta.song_intervals`，可加 `--no-song-filter` 关闭）** + `Qwen3-ForcedAligner-0.6B` 逐字时间戳对齐 + 停顿切句防拉伸；支持按成员动态裁剪热词、歌回/外语自适应语种，以及默认跳过含人工校对锁定（`content_locked=1`）的分 P。**适合单场测试或指定分 P 强制重录**。
 - **必需环境**：必须使用 **`.venv-qwen-asr\Scripts\python.exe`**，并先设置 `PYTORCH_CUDA_ALLOC_CONF` 防止 Windows WDDM 显存膨胀。
 
 ```powershell
@@ -269,7 +269,7 @@ Stop-Process -Id <PID> -Force
 - **作用与内容**：使用 AudioSet AST（`MIT/ast-finetuned-audioset-10-10-0.4593`，`win=10s, stride=2.5s, edge_trim=4.5s, min_dur=20s`）识别存量录播中的纯音乐待机幻觉与中/外语歌曲段，单事务物理删除对应字幕并同步刷新 FTS5 与 `videos.line_count`（顺带清理漏网热词串联泄露句）。
 - **安全与续跑特性**：
   - 严格跳过人工校对锁定行（`content_locked = 1`），边缘高置信主播句（`host, sim >= 0.55`）需 `>= 85%` 重叠才判定剔除；
-  - 已清洗分 P 自动标记 `videos.song_filter_status = 'done'`，支持随时中断/断点续跑；
+  - 已清洗分 P 自动标记 `videos.song_filter_status = 'done'` 并将 AST 检出区间（含 `start_sec / end_sec / kind / avg_singing / avg_music / avg_speech`，0 首写 `[]`）持久化至 `videos.extra_meta.song_intervals`，支持随时中断/断点续跑；
   - 优雅暂停：创建 `data\tmp_asr\PAUSE_SONG`，当前分 P 原子落库后退出并**自动清理哨兵**（无需手动删标记）。
 
 ```powershell
