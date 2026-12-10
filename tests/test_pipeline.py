@@ -1427,6 +1427,7 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
             subtitle_lan="asr-qwen3-1.7b",
             subtitle_status="ok",
             voiceprint_status="done",
+            song_filter_status="done",
         ),
         [
             SubtitleRow(
@@ -1459,6 +1460,7 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
             subtitle_lan="asr-qwen3-1.7b",
             subtitle_status="ok",
             voiceprint_status="none",
+            song_filter_status="done",
         ),
         [
             SubtitleRow(
@@ -1493,7 +1495,7 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
     assert svc_main.search(SearchQuery(q="未完成声纹中间态"))["pagination"]["total"] == 0
 
     # 4. 下次定时同步：远端又新增 BV1NEW000002；缓存库中 BV1NEW P1 的已转录成果应被保留（不重复转录），
-    #    BV1NEW P3 与新发现的 BV1NEW000002 合并入队
+    #    BV1NEW P3 与新发现的 BV1NEW000002 合并入队；另验证 song_filter_status='none' 也会被门禁拦住
     fake.videos["BV1NEW000002"] = [VideoPageInfo(page=1, cid=301, part_title="P1", duration_sec=2000)]
     fake.pub_dates["BV1NEW000002"] = ("2026-12-03", 1764762000)
     st2 = stage_incremental_from_ups(main_db, cache_db, cfg, targets=["沐霂"], limit=10, client=fake)  # type: ignore[arg-type]
@@ -1503,11 +1505,65 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
     q2 = get_cache_queue_stats(cache_db)
     assert q2["pending_asr_parts"] == 2  # BV1NEW000001 P3 + BV1NEW000002 P1
     assert q2["pending_sv_parts"] == 1   # BV1NEW000001 P1
+    assert q2["pending_song_parts"] == 0
+
+    # 4b. 验证 song_filter_status='none' 的异常漏洗分 P 绝不能通过合入门禁，且能被队列感知为 pending_song_parts
+    cache_db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1NOSONG001",
+            page=1,
+            up_uid=1878154667,
+            up_name="沐霂",
+            title="未跑歌曲过滤测试",
+            pub_date="2026-12-03",
+            pub_ts=1764762001,
+            duration_sec=1200,
+            subtitle_lan="asr-qwen3-1.7b",
+            subtitle_status="ok",
+            voiceprint_status="done",
+            song_filter_status="none",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1NOSONG001",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=1.0,
+                end_sec=4.0,
+                content="未完成歌曲过滤不得提前合入主库",
+                source="qwen3_asr",
+                speaker_label="host",
+                speaker_name="沐霂",
+            )
+        ],
+        replace_existing=True,
+    )
+    q_song = get_cache_queue_stats(cache_db)
+    assert q_song["pending_song_parts"] == 1
+    assert q_song["ready_to_commit_ok_parts"] == 0
+    c_block = commit_completed_from_cache(main_db, cache_db, optimize_main=False)
+    assert c_block["committed_ok_parts"] == 0
+    assert main_db.get_video("BV1NOSONG001", 1) is None
+    # 模拟兜底歌词清洗把纯音乐分 P 洗成 0 行（line_count=0, song_filter_status='done'）-> 作为终态 asr_empty 合入清理
+    cache_db.apply_part_song_filter(
+        "BV1NOSONG001",
+        1,
+        [int(SearchService(cache_db).get_subtitle_window("BV1NOSONG001", 1)["items"][0]["id"])],
+        status="done",
+    )
+    q_after_clean = get_cache_queue_stats(cache_db)
+    assert q_after_clean["pending_song_parts"] == 0
+    assert q_after_clean["ready_to_commit_terminal_parts"] == 1
+    c_term = commit_completed_from_cache(main_db, cache_db, optimize_main=False)
+    assert c_term["committed_terminal_parts"] == 1
+    assert main_db.get_video("BV1NOSONG001", 1)["subtitle_status"] == "asr_empty"
+    assert main_db.get_video("BV1NOSONG001", 1)["song_filter_status"] == "done"
 
     # 5. 模拟把剩余分 P 全部补齐（含硬保护校验：即便缓存库强行塞入主库已有 ok 分 P，也不得覆盖主库）
     with cache_db.session() as conn:
         conn.execute(
-            "UPDATE videos SET voiceprint_status = 'done' WHERE bvid = 'BV1NEW000001' AND page = 1"
+            "UPDATE videos SET voiceprint_status = 'done', song_filter_status = 'done' WHERE bvid = 'BV1NEW000001' AND page = 1"
         )
     for b, p in (("BV1NEW000001", 3), ("BV1NEW000002", 1)):
         cache_db.save_video_and_subtitles(
@@ -1523,6 +1579,7 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
                 subtitle_lan="asr-qwen3-1.7b",
                 subtitle_status="ok",
                 voiceprint_status="done",
+                song_filter_status="done",
             ),
             [
                 SubtitleRow(
@@ -1553,6 +1610,7 @@ def test_incremental_staging_cache_isolation_pause_merge_and_commit_gate(tmp_pat
             subtitle_lan="asr-qwen3-1.7b",
             subtitle_status="ok",
             voiceprint_status="done",
+            song_filter_status="done",
         ),
         [
             SubtitleRow(

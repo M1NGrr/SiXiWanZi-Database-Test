@@ -4,8 +4,9 @@
   1. 增量发现（stage）对比「主库已完成记录 + 缓存库已有任务」，只把新分 P / 同 BV 追加分 P
      登记到独立缓存库（默认 data/incremental_cache.db），主库全程零写入；
   2. Qwen3-ASR-1.7B 转录、5-Prototype 声纹打分、v1.3 词表纠错全部在缓存库上执行；
-  3. 仅满足严格准入门禁的分 P（ok + asr-qwen3-1.7b + line_count>0 + voiceprint_status='done'，
-     以及终态无语音元数据 asr_empty / <15s 碎片）才会单事务原子合入主库，且绝不覆盖主库已有 ok 分 P；
+  3. 仅满足严格准入门禁的分 P（ok + asr-qwen3-1.7b + line_count>0 + voiceprint_status='done'
+     + song_filter_status='done'，以及终态无语音元数据 asr_empty / <15s 碎片 / 歌词洗空分 P）
+     才会单事务原子合入主库，且绝不覆盖主库已有 ok 分 P；
   4. 临时暂停、断电或单场失败时，未完成内容安全保留在缓存库，下次同步自动合并续跑。
 """
 
@@ -54,6 +55,15 @@ def get_cache_queue_stats(cache_db: CorpusDB) -> Dict[str, Any]:
                AND (voiceprint_status IS NULL OR voiceprint_status = '' OR voiceprint_status = 'none')
             """
         ).fetchone()
+        pending_song_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(duration_sec), 0) AS total_sec
+              FROM videos
+             WHERE subtitle_status = 'ok'
+               AND line_count > 0
+               AND (song_filter_status IS NULL OR song_filter_status = '' OR song_filter_status = 'none')
+            """
+        ).fetchone()
         ready_ok_row = conn.execute(
             """
             SELECT COUNT(*) AS cnt, COALESCE(SUM(line_count), 0) AS lines
@@ -62,6 +72,7 @@ def get_cache_queue_stats(cache_db: CorpusDB) -> Dict[str, Any]:
                AND subtitle_lan = ?
                AND line_count > 0
                AND voiceprint_status = 'done'
+               AND song_filter_status = 'done'
             """,
             (QWEN3_LAN_TAG,),
         ).fetchone()
@@ -71,6 +82,7 @@ def get_cache_queue_stats(cache_db: CorpusDB) -> Dict[str, Any]:
               FROM videos
              WHERE subtitle_status = 'asr_empty'
                 OR (subtitle_status = 'no_subtitle' AND duration_sec > 0 AND duration_sec < ?)
+                OR (subtitle_status = 'ok' AND line_count = 0 AND song_filter_status = 'done')
             """,
             (MIN_ASR_DURATION_SEC,),
         ).fetchone()
@@ -80,6 +92,8 @@ def get_cache_queue_stats(cache_db: CorpusDB) -> Dict[str, Any]:
     pending_asr_sec = int(pending_asr_row["total_sec"] or 0)
     pending_sv = int(pending_sv_row["cnt"] or 0)
     pending_sv_sec = int(pending_sv_row["total_sec"] or 0)
+    pending_song = int(pending_song_row["cnt"] or 0)
+    pending_song_sec = int(pending_song_row["total_sec"] or 0)
     ready_ok = int(ready_ok_row["cnt"] or 0)
     ready_ok_lines = int(ready_ok_row["lines"] or 0)
     ready_term = int(ready_term_row["cnt"] or 0)
@@ -91,10 +105,12 @@ def get_cache_queue_stats(cache_db: CorpusDB) -> Dict[str, Any]:
         "pending_asr_hours": round(pending_asr_sec / 3600.0, 2),
         "pending_sv_parts": pending_sv,
         "pending_sv_hours": round(pending_sv_sec / 3600.0, 2),
+        "pending_song_parts": pending_song,
+        "pending_song_hours": round(pending_song_sec / 3600.0, 2),
         "ready_to_commit_ok_parts": ready_ok,
         "ready_to_commit_ok_lines": ready_ok_lines,
         "ready_to_commit_terminal_parts": ready_term,
-        "has_gpu_work": (pending_asr > 0) or (pending_sv > 0),
+        "has_gpu_work": (pending_asr > 0) or (pending_sv > 0) or (pending_song > 0),
         "has_commit_work": (ready_ok > 0) or (ready_term > 0),
     }
 
@@ -305,9 +321,10 @@ def commit_completed_from_cache(
 
     准入门禁：
       1. 有效转录分 P：subtitle_status='ok' AND subtitle_lan='asr-qwen3-1.7b'
-         AND line_count > 0 AND voiceprint_status='done'
+         AND line_count > 0 AND voiceprint_status='done' AND song_filter_status='done'
       2. 终态无语音分 P（防重复下载）：subtitle_status='asr_empty'
          OR (subtitle_status='no_subtitle' AND duration_sec > 0 AND duration_sec < 15)
+         OR (subtitle_status='ok' AND line_count = 0 AND song_filter_status='done')
     硬保护：绝不覆盖主库中已存在的 subtitle_status='ok' 分 P。
     """
     main_db.init_db()
@@ -327,6 +344,7 @@ def commit_completed_from_cache(
                AND subtitle_lan = ?
                AND line_count > 0
                AND voiceprint_status = 'done'
+               AND song_filter_status = 'done'
              ORDER BY pub_date ASC, bvid ASC, page ASC
             """,
             (QWEN3_LAN_TAG,),
@@ -337,6 +355,7 @@ def commit_completed_from_cache(
               FROM videos
              WHERE subtitle_status = 'asr_empty'
                 OR (subtitle_status = 'no_subtitle' AND duration_sec > 0 AND duration_sec < ?)
+                OR (subtitle_status = 'ok' AND line_count = 0 AND song_filter_status = 'done')
              ORDER BY pub_date ASC, bvid ASC, page ASC
             """,
             (MIN_ASR_DURATION_SEC,),
@@ -364,6 +383,8 @@ def commit_completed_from_cache(
 
         for vr in ready_term_rows:
             vdict = {c: vr[c] for c in VIDEO_COLS}
+            if str(vdict.get("subtitle_status") or "") == "ok" and int(vdict.get("line_count") or 0) == 0:
+                vdict["subtitle_status"] = "asr_empty"
             bundle.append((vdict, [], False))
 
     placeholders = ", ".join("?" for _ in VIDEO_COLS)

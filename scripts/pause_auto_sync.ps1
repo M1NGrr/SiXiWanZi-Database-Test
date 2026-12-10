@@ -16,7 +16,8 @@ New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $sentinels = @(
     (Join-Path $LogDir "PAUSE_AUTO_SYNC"),
     (Join-Path $LogDir "PAUSE_QWEN3"),
-    (Join-Path $LogDir "PAUSE_SV")
+    (Join-Path $LogDir "PAUSE_SV"),
+    (Join-Path $LogDir "PAUSE_SONG")
 )
 
 $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"

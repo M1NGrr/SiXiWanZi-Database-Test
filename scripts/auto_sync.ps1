@@ -40,6 +40,7 @@ $CloudEnvFile = Join-Path $Root ".cloud_sync.env"
 $PauseAuto = Join-Path $LogDir "PAUSE_AUTO_SYNC"
 $PauseQwen = Join-Path $LogDir "PAUSE_QWEN3"
 $PauseSv   = Join-Path $LogDir "PAUSE_SV"
+$PauseSong = Join-Path $LogDir "PAUSE_SONG"
 
 function Write-Log([string]$Msg) {
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg"
@@ -103,11 +104,11 @@ function Send-ToastNotification([string]$Title, [string]$Body) {
 }
 
 function Clear-PauseSentinels {
-    Remove-Item -Force -ErrorAction SilentlyContinue $PauseAuto, $PauseQwen, $PauseSv
+    Remove-Item -Force -ErrorAction SilentlyContinue $PauseAuto, $PauseQwen, $PauseSv, $PauseSong
 }
 
 function Test-PauseRequested {
-    return (Test-Path $PauseAuto) -or (Test-Path $PauseQwen) -or (Test-Path $PauseSv)
+    return (Test-Path $PauseAuto) -or (Test-Path $PauseQwen) -or (Test-Path $PauseSv) -or (Test-Path $PauseSong)
 }
 
 function Get-CacheStats {
@@ -265,9 +266,10 @@ try {
         exit 1
     }
 
-    Write-Log ("阶段 1 完成: 新登记待转录={0}, 短碎片={1}, 失败={2} | 缓存队列: 待转录={3} ({4}h), 待声纹={5}, 待合入={6}" -f `
+    $songQueueNote = if ([int]$queue.pending_song_parts -gt 0) { ", 待歌词补洗=$($queue.pending_song_parts)" } else { "" }
+    Write-Log ("阶段 1 完成: 新登记待转录={0}, 短碎片={1}, 失败={2} | 缓存队列: 待转录={3} ({4}h), 待声纹={5}{6}, 待合入={7}" -f `
         ($stageInfo.parts_staged_pending -as [int]), ($stageInfo.parts_staged_short -as [int]), ($stageInfo.parts_failed -as [int]), `
-        $queue.pending_asr_parts, $queue.pending_asr_hours, $queue.pending_sv_parts, ($queue.ready_to_commit_ok_parts + $queue.ready_to_commit_terminal_parts))
+        $queue.pending_asr_parts, $queue.pending_asr_hours, $queue.pending_sv_parts, $songQueueNote, ($queue.ready_to_commit_ok_parts + $queue.ready_to_commit_terminal_parts))
 
     if ($DryRun) {
         Write-Log "[DRY-RUN] 仅执行阶段 1 队列检查，不启动 GPU 转录与主库合入。"
@@ -305,6 +307,7 @@ try {
     $gpuUsed = $false
     $qwenExit = 0
     $svExit = 0
+    $songExit = 0
     $normExit = 0
 
     if ($queue.has_gpu_work) {
@@ -315,7 +318,8 @@ try {
         }
 
         $gpuUsed = $true
-        $startMsg = "待处理：转录 $($queue.pending_asr_parts) 个分 P（约 $($queue.pending_asr_hours)h），声纹 $($queue.pending_sv_parts) 个分 P。如需暂停请运行 pause_auto_sync.ps1。"
+        $songStartNote = if ([int]$queue.pending_song_parts -gt 0) { "，待歌词补洗 $($queue.pending_song_parts) 个分 P" } else { "" }
+        $startMsg = "待处理：转录 $($queue.pending_asr_parts) 个分 P（约 $($queue.pending_asr_hours)h），声纹 $($queue.pending_sv_parts) 个分 P$songStartNote。如需暂停请运行 pause_auto_sync.ps1。"
         Write-Log "[GPU] $startMsg"
         Send-ToastNotification "四禧丸子语料库 · 正在占用 GPU" $startMsg
 
@@ -375,10 +379,53 @@ try {
                     }
                 }
                 $rem = Get-CacheStats
-                $remCnt = if ($rem) { [int]$rem.pending_asr_parts + [int]$rem.pending_sv_parts } else { 0 }
+                $remCnt = if ($rem) { [int]$rem.pending_asr_parts + [int]$rem.pending_sv_parts + [int]$rem.pending_song_parts } else { 0 }
                 $pauseMsg = "声纹阶段已临时暂停并释放 GPU$committedMsg；缓存库剩余 $remCnt 个待处理项，将在下次同步自动继续。"
                 Write-Log "[PAUSED] $pauseMsg"
                 Send-ToastNotification "四禧丸子语料库 · 已临时暂停（GPU 已释放）" $pauseMsg
+                exit 0
+            }
+        }
+
+        # 2b-song. 条件兜底：仅当缓存库存在未完成 AST 歌词清洗的 ok 分 P 时补跑（正常 2a 已前置过滤，此处零耗时跳过）
+        $postSvQueue = Get-CacheStats
+        if ($postSvQueue -and [int]$postSvQueue.pending_song_parts -gt 0) {
+            $oldDbEnvSong = $env:ZJ_DB_PATH
+            $env:ZJ_DB_PATH = $CacheDbPath
+            $env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.6,max_split_size_mb:64"
+            try {
+                Write-Log "==> [2b-song] 检测到缓存库有 $($postSvQueue.pending_song_parts) 个未完成歌词过滤的分 P，启动 AST 兜底清洗..."
+                & $QwenPy scripts\clean_corpus_songs.py --limit 0 --prefetch 3 --log-file $LogFile
+                $songExit = $LASTEXITCODE
+            } finally {
+                if ($null -eq $oldDbEnvSong) {
+                    Remove-Item Env:ZJ_DB_PATH -ErrorAction SilentlyContinue
+                } else {
+                    $env:ZJ_DB_PATH = $oldDbEnvSong
+                }
+            }
+
+            if (Test-PauseRequested) {
+                Clear-PauseSentinels
+                $postPauseQueue2 = Get-CacheStats
+                $committedMsg2 = ""
+                if ($postPauseQueue2 -and $postPauseQueue2.has_commit_work) {
+                    if ([int]$postPauseQueue2.ready_to_commit_ok_parts -gt 0) {
+                        & $MainPy run.py --db $CacheDbPath normalize-corpus 2>&1 | Out-Null
+                    }
+                    $cRun2 = Invoke-StagingCmd @("commit")
+                    if ($cRun2.ExitCode -eq 0 -and $cRun2.StdOut -and $cRun2.StdOut.Trim()) {
+                        $cInfo2 = ($cRun2.StdOut | ConvertFrom-Json)
+                        if ([int]$cInfo2.committed_ok_parts -gt 0) {
+                            $committedMsg2 = "（已顺手合入已完工分 P $($cInfo2.committed_ok_parts) 个）"
+                        }
+                    }
+                }
+                $rem2 = Get-CacheStats
+                $remCnt2 = if ($rem2) { [int]$rem2.pending_asr_parts + [int]$rem2.pending_sv_parts + [int]$rem2.pending_song_parts } else { 0 }
+                $pauseMsg2 = "歌词补洗阶段已临时暂停并释放 GPU$committedMsg2；缓存库剩余 $remCnt2 个待处理项，将在下次同步自动继续。"
+                Write-Log "[PAUSED] $pauseMsg2"
+                Send-ToastNotification "四禧丸子语料库 · 已临时暂停（GPU 已释放）" $pauseMsg2
                 exit 0
             }
         }
@@ -422,6 +469,7 @@ try {
     $okLines = if ($commitInfo) { [int]$commitInfo.committed_subtitles } else { 0 }
     $remAsr = if ($afterQueue) { [int]$afterQueue.pending_asr_parts } else { 0 }
     $remSv = if ($afterQueue) { [int]$afterQueue.pending_sv_parts } else { 0 }
+    $remSong = if ($afterQueue) { [int]$afterQueue.pending_song_parts } else { 0 }
 
     $cloudSuffix = ""
     if ($cloudRes.status -eq "synced") {
@@ -434,9 +482,10 @@ try {
     if ($stageExit -ne 0) { $failReasons += "回放列表检查异常" }
     if ($qwenExit -ne 0) { $failReasons += "Qwen3 转录存在失败分 P" }
     if ($svExit -ne 0) { $failReasons += "声纹打分存在失败分 P" }
+    if ($songExit -ne 0) { $failReasons += "歌词兜底清洗存在失败分 P" }
     if ($normExit -ne 0) { $failReasons += "词表纠错返回异常" }
     if ($commitExit -ne 0) { $failReasons += "原子合入主库失败" }
-    if ($remAsr -gt 0 -or $remSv -gt 0) { $failReasons += "缓存库仍有未完成项（待转录=$remAsr，待声纹=$remSv）" }
+    if ($remAsr -gt 0 -or $remSv -gt 0 -or $remSong -gt 0) { $failReasons += "缓存库仍有未完成项（待转录=$remAsr，待声纹=$remSv，待歌词补洗=$remSong）" }
     if ($cloudRes.status -eq "failed") { $failReasons += "云端差量热同步失败（可稍后补跑 sync_to_cloud.ps1 -SyncOnly）" }
 
     if ($failReasons.Count -gt 0) {
