@@ -109,13 +109,20 @@ def build_public_router(db: CorpusDB, cfg: AppConfig) -> APIRouter:
             "latest_video": raw.get("latest_video"),
             "announcements": _load_announcements(),
             "by_up": raw["by_up"],
+            "group_parts": raw.get("group_parts", 0),
+            "group_lines": raw.get("group_lines", 0),
         }
 
     @router.get("/search", summary="关键词检索 AI 字幕语料")
     def search(
         q: str = Query(default="", description="检索关键词（空格分隔多词 AND）"),
         up_name: Optional[str] = Query(
-            default=None, description="UP 主简称过滤，支持逗号分隔多个，如 沐霂,恬豆"
+            default=None, description="UP 主简称过滤（支持逗号分隔多个及并行标签 团播，如 沐霂,恬豆 或 沐霂,团播）"
+        ),
+        scene_type: Optional[str] = Query(
+            default=None,
+            pattern="^(all|solo|group)$",
+            description="直播形式筛选：all=全部，solo=仅单播（不含团播），group=仅团播（≥2位成员同场）",
         ),
         date_from: Optional[str] = Query(default=None, description="起始日期 YYYY-MM-DD"),
         date_to: Optional[str] = Query(default=None, description="截止日期 YYYY-MM-DD"),
@@ -142,6 +149,7 @@ def build_public_router(db: CorpusDB, cfg: AppConfig) -> APIRouter:
         req = SearchQuery(
             q=q,
             up_names=up_list,
+            scene_type=scene_type,
             date_from=date_from,
             date_to=date_to,
             bvid=bvid,

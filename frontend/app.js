@@ -4,6 +4,15 @@
   const CFG = window.SIXIWANZI_CONFIG || window.ZHIJIANG_CONFIG || {};
   const API_BASE = (CFG.API_BASE || "").replace(/\/+$/, "");
 
+  const GROUP_TAG = "团播";
+  const GROUP_THEME = {
+    color: "#7C6FD6",
+    bg: "#F3F1FC",
+    ink: "#4E3FA8",
+    fan: "多人联动",
+    official: "双播 / 团播 / 3D 团建"
+  };
+
   const MEMBER_THEMES = {
     "沐霂": { color: "#A1D29A", bg: "#F2F9F1", ink: "#2E6A29", fan: "小沐标", official: "沐霂是MUMU呀" },
     "又一": { color: "#E3BA09", bg: "#FDF9E6", ink: "#8A6A00", fan: "酥酥又", official: "又一充电中" },
@@ -84,6 +93,7 @@
   }
 
   function getTheme(upName) {
+    if (upName === GROUP_TAG) return GROUP_THEME;
     return MEMBER_THEMES[upName] || {
       color: "#4B6373",
       bg: "#F1F4F6",
@@ -109,13 +119,22 @@
     const ups = Array.from(state.selectedUps);
     if (ups.length === 1) {
       const upName = ups[0];
+      if (upName === GROUP_TAG) {
+        const gLines = state.stats ? Number(state.stats.group_lines || 0) : 0;
+        const countText = gLines >= 10000
+          ? ` ${Math.round(gLines / 10000)} 万+ 条`
+          : (gLines > 0 ? ` ${formatNumber(gLines)} 条` : "");
+        input.placeholder = `在 团播（多人同场）的${countText}字幕中搜索台词、热梗或名场面…（空格分隔多词）`;
+        return;
+      }
       const upStat = state.stats && state.stats.by_up
         ? state.stats.by_up.find((u) => u.up_name === upName)
         : null;
-      const countText = upStat && upStat.subtitle_lines >= 10000
-        ? ` ${Math.round(upStat.subtitle_lines / 10000)} 万+ 条`
-        : (upStat ? ` ${formatNumber(upStat.subtitle_lines)} 条` : "");
-      input.placeholder = `在 ${upName} 的${countText}字幕中搜索台词、热梗或名场面…（空格分隔多词）`;
+      const effLines = upStat ? (upStat.solo_lines ?? upStat.subtitle_lines) : 0;
+      const countText = effLines >= 10000
+        ? ` ${Math.round(effLines / 10000)} 万+ 条`
+        : (effLines > 0 ? ` ${formatNumber(effLines)} 条` : "");
+      input.placeholder = `在 ${upName}（单播）的${countText}字幕中搜索台词、热梗或名场面…（空格分隔多词）`;
     } else if (ups.length > 1) {
       input.placeholder = `在 ${ups.join("、")} 的字幕中搜索台词、热梗或名场面…（空格分隔多词）`;
     } else {
@@ -168,10 +187,10 @@
 
     const allActive = state.selectedUps.size === 0 ? "active" : "";
     const allBtn = `
-      <span class="strip-label">成员（可多选）</span>
+      <span class="strip-label">单播 / 团播（可多选）</span>
       <button type="button" class="member-chip ${allActive}"
         data-up="" style="--chip-color:#576690;--chip-bg:#F1F3F8;--chip-ink:#1B2232;">
-        全部成员
+        全部
       </button>
     `;
     const memberBtns = members.map((m) => {
@@ -180,14 +199,25 @@
       const active = state.selectedUps.has(m.up_name) ? "active" : "";
       return `
         <button type="button" class="member-chip ${active}" data-up="${esc(m.up_name)}"
-          style="--chip-color:${color};--chip-bg:${t.bg};--chip-ink:${t.ink};">
+          style="--chip-color:${color};--chip-bg:${t.bg};--chip-ink:${t.ink};"
+          title="仅筛选 ${esc(m.up_name)} 单播场次（可与团播多选组合）">
           <span class="color-dot" style="background:${color};"></span>
           ${esc(m.up_name)}
         </button>
       `;
     }).join("");
 
-    wrap.innerHTML = allBtn + memberBtns;
+    const groupActive = state.selectedUps.has(GROUP_TAG) ? "active" : "";
+    const groupBtn = `
+      <button type="button" class="member-chip ${groupActive}" data-up="${GROUP_TAG}"
+        style="--chip-color:${GROUP_THEME.color};--chip-bg:${GROUP_THEME.bg};--chip-ink:${GROUP_THEME.ink};"
+        title="仅筛选四禧丸子 ≥2 位成员同场直播（双播 / 团播 / 3D 团建）">
+        <span class="color-dot color-dot-group"></span>
+        ${GROUP_TAG}
+      </button>
+    `;
+
+    wrap.innerHTML = allBtn + memberBtns + groupBtn;
     wrap.querySelectorAll(".member-chip").forEach((btn) => {
       btn.addEventListener("click", () => toggleMember(btn.dataset.up || "", false));
     });
@@ -205,8 +235,8 @@
       } else {
         state.selectedUps.add(upName);
       }
-      const totalMembers = state.members.length || Object.keys(MEMBER_THEMES).length;
-      if (state.selectedUps.size >= totalMembers) {
+      const totalChoices = (state.members.length || Object.keys(MEMBER_THEMES).length) + 1;
+      if (state.selectedUps.size >= totalChoices) {
         state.selectedUps.clear();
       }
     }
@@ -324,12 +354,14 @@
       ? state.members
       : Object.keys(MEMBER_THEMES).map((up_name) => ({ up_name, ...MEMBER_THEMES[up_name] }));
 
-    $("memberGrid").innerHTML = members.map((m) => {
+    const memberCardsHtml = members.map((m) => {
       const t = getTheme(m.up_name);
       const color = m.color || t.color;
       const stat = byUpMap[m.up_name];
-      const partsText = stat ? `${formatNumber(stat.ok_parts)} 个分P` : "—";
-      const linesText = stat ? `${formatNumber(stat.subtitle_lines)} 条字幕` : "—";
+      const soloParts = stat ? (stat.solo_parts ?? stat.ok_parts) : null;
+      const soloLines = stat ? (stat.solo_lines ?? stat.subtitle_lines) : null;
+      const partsText = soloParts !== null ? `${formatNumber(soloParts)} 个单播分P` : "—";
+      const linesText = soloLines !== null ? `${formatNumber(soloLines)} 条字幕` : "—";
       return `
         <button type="button" class="member-card" data-up="${esc(m.up_name)}"
           style="--m-color:${color};--m-bg:${t.bg};--m-ink:${t.ink};">
@@ -350,6 +382,30 @@
         </button>
       `;
     }).join("");
+
+    const groupPartsText = st && st.group_parts !== undefined ? `${formatNumber(st.group_parts)} 个团播分P` : "—";
+    const groupLinesText = st && st.group_lines !== undefined ? `${formatNumber(st.group_lines)} 条字幕` : "—";
+    const groupCardHtml = `
+      <button type="button" class="member-card member-card-group" data-up="${GROUP_TAG}"
+        style="--m-color:${GROUP_THEME.color};--m-bg:${GROUP_THEME.bg};--m-ink:${GROUP_THEME.ink};">
+        <div class="member-card-top">
+          <div class="member-id">
+            <span class="member-avatar member-avatar-group">团</span>
+            <div style="min-width:0;">
+              <div class="member-name">${GROUP_TAG}</div>
+              <div class="member-official">${esc(GROUP_THEME.official)}</div>
+            </div>
+          </div>
+          <span class="fan-pill">${esc(GROUP_THEME.fan)}</span>
+        </div>
+        <div class="member-card-stats">
+          <span>${groupPartsText}</span>
+          <span>${groupLinesText}</span>
+        </div>
+      </button>
+    `;
+
+    $("memberGrid").innerHTML = memberCardsHtml + groupCardHtml;
 
     $("memberGrid").querySelectorAll(".member-card").forEach((card) => {
       card.addEventListener("click", () => {
@@ -450,7 +506,16 @@
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (state.selectedUps.size > 0) {
-      params.set("up_name", Array.from(state.selectedUps).join(","));
+      const hasGroup = state.selectedUps.has(GROUP_TAG);
+      const selectedMembers = Array.from(state.selectedUps).filter((u) => u !== GROUP_TAG);
+      if (hasGroup && selectedMembers.length === 0) {
+        params.set("scene_type", "group");
+      } else if (!hasGroup && selectedMembers.length > 0) {
+        params.set("up_name", selectedMembers.join(","));
+        params.set("scene_type", "solo");
+      } else if (hasGroup && selectedMembers.length > 0) {
+        params.set("up_name", [...selectedMembers, GROUP_TAG].join(","));
+      }
     }
     const df = $("dateFrom").value;
     const dt = $("dateTo").value;
@@ -514,6 +579,9 @@
       $("hitList").innerHTML = data.items.map((it) => {
         const t = getTheme(it.up_name);
         const spkBadge = formatSpeakerBadge(it.speaker_label, it.speaker_name, it.speaker_sim, it.up_name, it.speaker_locked);
+        const groupBadge = it.scene_type === "group"
+          ? `<span class="badge badge-group" title="经四成员高置信声纹识别为多人同场直播">团播</span>`
+          : "";
         const cardMod = it.speaker_label === "external" ? " is-external" : "";
         return `
           <article class="hit-card${cardMod}" style="--m-color:${t.color};--m-bg:${t.bg};--m-ink:${t.ink};">
@@ -522,6 +590,7 @@
                 <span class="color-dot" style="background:${t.color};"></span>
                 ${esc(it.up_name)}
               </span>
+              ${groupBadge}
               <span class="badge badge-time">${esc(it.start_hms)} ~ ${esc(it.end_hms)}</span>
               ${spkBadge}
               <span>${esc(it.pub_date)}</span>

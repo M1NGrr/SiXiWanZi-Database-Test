@@ -13,6 +13,7 @@ from .normalizer import build_fuzzy_fts_query
 class SearchQuery:
     q: str = ""
     up_names: Optional[Sequence[str]] = None
+    scene_type: Optional[str] = None  # all | solo | group
     date_from: Optional[str] = None
     date_to: Optional[str] = None
     bvid: Optional[str] = None
@@ -87,12 +88,33 @@ class SearchService:
         elif eff_source == "external":
             where_clauses.append("s.speaker_label = 'external'")
 
-        if req.up_names:
-            cleaned_ups = [u.strip() for u in req.up_names if u and u.strip()]
-            if cleaned_ups:
-                placeholders = ",".join("?" for _ in cleaned_ups)
-                where_clauses.append(f"s.up_name IN ({placeholders})")
-                params.extend(cleaned_ups)
+        eff_scene = (req.scene_type or "").strip().lower()
+        cleaned_ups = [u.strip() for u in (req.up_names or []) if u and u.strip()]
+        wants_group_union = any(u in ("团播", "group") for u in cleaned_ups)
+        member_ups = [u for u in cleaned_ups if u not in ("团播", "group")]
+
+        if wants_group_union and member_ups:
+            # 严格并列多选：所选成员的单播 ∪ 全部团播
+            placeholders = ",".join("?" for _ in member_ups)
+            where_clauses.append(
+                f"(s.scene_type = 'group' OR (s.up_name IN ({placeholders}) AND s.scene_type != 'group'))"
+            )
+            params.extend(member_ups)
+        elif wants_group_union:
+            where_clauses.append("s.scene_type = 'group'")
+        elif member_ups:
+            placeholders = ",".join("?" for _ in member_ups)
+            where_clauses.append(f"s.up_name IN ({placeholders})")
+            params.extend(member_ups)
+            if eff_scene == "solo":
+                where_clauses.append("s.scene_type != 'group'")
+            elif eff_scene == "group":
+                where_clauses.append("s.scene_type = 'group'")
+        else:
+            if eff_scene == "solo":
+                where_clauses.append("s.scene_type != 'group'")
+            elif eff_scene == "group":
+                where_clauses.append("s.scene_type = 'group'")
 
         if req.date_from:
             where_clauses.append("s.pub_date >= ?")
@@ -235,6 +257,7 @@ class SearchService:
             "fuzzy_expanded": fuzzy_expanded,
             "filters": {
                 "up_names": list(req.up_names) if req.up_names else None,
+                "scene_type": eff_scene or ("group" if (wants_group_union and not member_ups) else "all"),
                 "date_from": req.date_from,
                 "date_to": req.date_to,
                 "bvid": req.bvid,

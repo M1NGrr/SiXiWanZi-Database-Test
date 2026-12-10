@@ -1,7 +1,7 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `2026-12-10`（已启用云主机自动差量热同步、单视频补录隔离门禁、AST 歌曲区间持久化与 CAM++ 歌曲声纹回填及 L1/L2/L2.5 歌单挖掘工具链）  
+> **最后核对基线**：`main` @ `2026-12-11`（已启用云主机自动差量热同步、单视频补录隔离门禁、AST 歌曲区间持久化与 CAM++ 歌曲声纹回填、L1/L2/L2.5 歌单挖掘工具链，以及基于高置信声纹的单播/团播自动分类与严格并列 5 标签检索）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
@@ -24,7 +24,7 @@
 | **歌曲清洗** | `scripts/clean_corpus_songs.py` | 存量语料库 AST 纯音乐幻觉与歌曲歌词批量物理清洗（支持断点续跑、`PAUSE_SONG` 优雅暂停与 `content_locked=1` 保护） | `.venv-qwen-asr` | 是 | 是 |
 | **歌曲挖掘** | `scripts/extract_song_candidates.py` | 双轨只读歌曲区间挖掘（新增量优先直读 `videos.extra_meta.song_intervals`，存量自动回退字幕空洞 + `song_clean.log`），导出前后报幕与空降链接 | `.venv` | 否（纯只读） | 否 |
 | **歌曲定名 L1/L2/L2.5** | `scripts/enrich_songs_l1_comments.py` / `scripts/l2_song_batcher.py` / `scripts/l25_zbackup_lyrics.py` | 漏斗 L1（B 站评论时间轴）、L2（紧凑分片子 Agent 报幕推理）与 L2.5（Z 盘清洗前冷备原始歌词 + 声纹真唱/播歌区分）及回写原表格 | `.venv` | 否（纯只读） | 否 |
-| **声纹打分** | `sixiwanzi_corpus/voiceprint.py`（`run.py score-voiceprints` / `enroll-voiceprint`） | 5-Prototype CAM++ GPU 声纹打分与成员声纹模板提取（读写 `config/voiceprints.json`） | `.venv` | 是 | 是（优先 CUDA） |
+| **声纹与团播打标** | `sixiwanzi_corpus/voiceprint.py`（`run.py score-voiceprints` / `enroll-voiceprint` / `tag-group-streams`） | 5-Prototype CAM++ GPU 声纹打分、成员声纹模板提取（读写 `config/voiceprints.json`），以及基于高置信声纹自动区分单播(`solo`)/团播(`group`) | `.venv` | 是 | 打分占 GPU；重算团播零 GPU |
 | **声纹校准** | `scripts/calibrate_voiceprint.py` / `scripts/upgrade_voiceprints.py` | 基于人工锁定样本校准成员阈值 / 跨年代 5 原型模板重建与留出集验证 | `.venv` | 只读库（`--apply` 写 JSON） | `upgrade` 用 GPU/CPU |
 | **纠错规则** | `config/correction_rules.json` + `sixiwanzi_corpus/normalizer.py`（`run.py normalize-corpus`） | v1.3 三层专有名词纠错引擎（FTS5 探针秒级扫描全库、跳过人工锁定行 `content_locked=1`） | `.venv` | 是（`--dry-run` 只读） | 否 |
 | **错词挖掘/巡检** | `scripts/mine_correction_rules.py` | 全库 SQLite 只读同音错词挖掘 + 人工校对历史（`subtitle_edits`）AI 错词巡检打包（`--ai-audit`） | `.venv` | 否（纯只读） | 否 |
@@ -229,7 +229,7 @@ Remove-Item -Force -ErrorAction SilentlyContinue data\tmp_asr\PAUSE_QWEN3
   - 声纹模板配置：`config/voiceprints.json`（4 位成员 × 5 原型 + 独立阈值）
   - 阈值校准脚本：`scripts/calibrate_voiceprint.py`（只读库中人工锁定样本 `speaker_locked=1`，网格搜索最优 F1 阈值）
   - 多原型升级脚本：`scripts/upgrade_voiceprints.py`（跨年代 5 原型重建 + 零泄露留出集验证）
-- **作用与内容**：使用阿里 3D-Speaker CAM++ ONNX 模型（CUDA GPU 优先）区分主播原声（`host`）、混合插嘴（`mixed`）与外部音轨（`external`）；已实测单机 B 站带宽与 GIL 瓶颈下推荐默认 `--prefetch 3 --batch-size 64`，无需盲目调高。当分 P 的 `videos.extra_meta.song_intervals` 含 `kind="song"` 区间时，复用已在内存的音频与 GPU 模型顺手抽样（每段最多 10 个 4s 窗，`<0.1s`）回填 `sv_windows` / `sv_host_ratio` / `sv_avg_sim` / `sv_max_sim` / `sv_singers`，零额外下载即区分“主播真唱（含合唱歌手）”与“播歌/看片/水友唱”。
+- **作用与内容**：使用阿里 3D-Speaker CAM++ ONNX 模型（CUDA GPU 优先）区分主播原声（`host`）、混合插嘴（`mixed`）与外部音轨（`external`）；每完成一个分 P 声纹落库时，自动基于高置信声纹（`sim>=0.65`）、5 分钟时间桶覆盖度与话轮交替度更新该分 P 的单播（`solo`）/团播（`group`）标签（跳过 `scene_locked=1` 人工锁定场次）。已实测单机 B 站带宽与 GIL 瓶颈下推荐默认 `--prefetch 3 --batch-size 64`，无需盲目调高。当分 P 的 `videos.extra_meta.song_intervals` 含 `kind="song"` 区间时，复用已在内存的音频与 GPU 模型顺手抽样（每段最多 10 个 4s 窗，`<0.1s`）回填 `sv_windows` / `sv_host_ratio` / `sv_avg_sim` / `sv_max_sim` / `sv_singers`，零额外下载即区分“主播真唱（含合唱歌手）”与“播歌/看片/水友唱”。
 - **优雅暂停特性**：创建 `data\tmp_asr\PAUSE_SV` 后，当前分 P 原子落库即退出并**自动删除 `PAUSE_SV`**（启动时也会自动清理残留 `PAUSE_SV`），下次重跑自动跳过 `voiceprint_status='done'`。
 
 ```powershell
@@ -258,6 +258,11 @@ Stop-Process -Id <PID> -Force
 
 # 2. 从单场干净片段更新某位成员主声纹模板
 .\.venv\Scripts\python.exe run.py enroll-voiceprint 沐霂 --bvid BV1xxxxxxxxx --page 1 --start 10:00 --end 15:00
+
+# 3. 基于已有高置信声纹批量重算全库单播(solo)/团播(group)标签（纯 SQLite 聚合，零 GPU，跳过 scene_locked=1）
+.\.venv\Scripts\python.exe run.py tag-group-streams --dry-run
+.\.venv\Scripts\python.exe run.py tag-group-streams
+# （单场重算或手工覆写：CLI 加 --bvid BV1xxx --page 1，或调本地私有接口 PATCH /api/v1/admin/videos/{bvid}/scene）
 
 # 3. 跨年代 5-Prototype 声纹模板重建与留出集验证（不加 --apply 仅评测，加 --apply 写回 JSON）
 .\.venv\Scripts\python.exe scripts\upgrade_voiceprints.py
@@ -480,6 +485,7 @@ nvidia-smi
 | **暂停 / 恢复手动 Qwen3 流水线** | 暂停：创建 `data\tmp_asr\PAUSE_QWEN3`；恢复：删除该文件后重跑 |
 | **单独强制重录某个 BV 的某一 P** | `.venv-qwen-asr` 跑 `scripts\qwen3_backfill.py --bvid <BV> --page <P> --force`（先设 `PYTORCH_CUDA_ALLOC_CONF`） |
 | **只补跑未打分分 P 的 GPU 声纹** | `.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0`（优雅暂停：创建 `data\tmp_asr\PAUSE_SV`） |
+| **按高置信声纹重算全库单播/团播标签** | 预览：`run.py tag-group-streams --dry-run` / 落库：`run.py tag-group-streams`（人工锁场次走 `PATCH /api/v1/admin/videos/{bvid}/scene`） |
 | **跑存量纯音乐与歌曲歌词物理清洗** | `.venv-qwen-asr` 跑 `scripts\clean_corpus_songs.py --limit 0 --log-file data\tmp_asr\song_clean.log`（优雅暂停：创建 `data\tmp_asr\PAUSE_SONG`） |
 | **双轨只读挖掘潜在歌曲区间与报幕上下文** | `.\.venv\Scripts\python.exe scripts\extract_song_candidates.py`（加 `--song-session-only` 仅扫歌回；自动优先读 `extra_meta.song_intervals`） |
 | **跑 L1 评论时间轴 / L2 分片 / L2.5 Z 盘冷备歌词补定名** | `scripts\enrich_songs_l1_comments.py` → `scripts\l2_song_batcher.py {prepare,status,merge}` → `scripts\l25_zbackup_lyrics.py {prepare,status,merge}` |

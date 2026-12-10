@@ -31,6 +31,7 @@ from .voiceprint import (
     DEFAULT_VOICEPRINTS_PATH,
     enroll_member_voiceprint,
     parse_time_to_sec,
+    recompute_group_scene_tags,
     run_voiceprint_scoring,
 )
 
@@ -430,6 +431,21 @@ def cmd_score_voiceprints(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_tag_group_streams(args: argparse.Namespace) -> int:
+    cfg = load_config(db_path=args.db)
+    db = CorpusDB(cfg.db_path)
+    res = recompute_group_scene_tags(
+        db,
+        bvid=args.bvid,
+        page=args.page,
+        dry_run=args.dry_run,
+        force_locked=args.force_locked,
+        progress_cb=lambda m: print(m, flush=True),
+    )
+    _print_json(res)
+    return 0
+
+
 def cmd_sync_manifest(args: argparse.Namespace) -> int:
     cfg = load_config(db_path=args.db)
     db = CorpusDB(cfg.db_path)
@@ -653,6 +669,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--keep-audio", action="store_true", help="保留临时 WAV 文件（调试用）")
     p_sv.add_argument("--cookie", default=None, help="临时覆盖 B 站 Cookie")
     p_sv.set_defaults(func=cmd_score_voiceprints)
+
+    p_grp = sub.add_parser(
+        "tag-group-streams",
+        help="基于已入库四成员高置信声纹与时间分布/话轮交替度，批量计算并更新单播(solo)/团播(group)标签",
+    )
+    p_grp.add_argument("--bvid", default=None, help="仅重算指定 BV 号")
+    p_grp.add_argument("--page", type=int, default=None, help="仅重算指定分 P（配合 --bvid）")
+    p_grp.add_argument("--dry-run", action="store_true", help="仅预览统计与样例，不写入数据库")
+    p_grp.add_argument("--force-locked", action="store_true", help="强制覆盖 scene_locked=1 的人工锁定场次")
+    p_grp.set_defaults(func=cmd_tag_group_streams)
 
     p_manifest = sub.add_parser("sync-manifest", help="导出当前数据库分 P 清单（用于增量同步比对）")
     p_manifest.add_argument("--out", default=None, help="写入指定文件路径（不填则直接输出到 stdout）")

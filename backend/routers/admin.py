@@ -52,6 +52,13 @@ class VisibilityPatchRequest(BaseModel):
     is_visible: int = Field(..., ge=0, le=1, description="1=可见，0=隐藏")
 
 
+class ScenePatchRequest(BaseModel):
+    page: Optional[int] = Field(default=None, description="为空则更新该 BV 号全部分 P")
+    scene_type: Literal["solo", "group", "unknown"] = Field(..., description="单播(solo) / 团播(group) / 未定(unknown)")
+    locked: bool = Field(default=True, description="是否锁定 scene_locked=1 防止后续自动重算覆盖")
+    note: str = Field(default="", max_length=200, description="人工标注备注")
+
+
 class CookieSaveRequest(BaseModel):
     cookie: str = Field(min_length=1, description="B 站 Cookie 字符串或单独的 SESSDATA 值")
 
@@ -628,6 +635,22 @@ def build_admin_router(db: CorpusDB, *, rules_path: Optional[Path] = None) -> AP
         if updated == 0:
             raise HTTPException(status_code=404, detail=f"未找到视频记录: {bvid}")
         return {"status": "ok", "bvid": bvid, "page": body.page, "affected_rows": updated}
+
+    @router.patch("/videos/{bvid}/scene", summary="人工修正并锁定视频分 P 的单播/团播标签")
+    def patch_video_scene(bvid: str, body: ScenePatchRequest) -> Dict[str, Any]:
+        reason = f"manual:{body.note.strip()}" if body.note.strip() else "manual"
+        res = db.update_part_scene_type(
+            bvid,
+            body.page,
+            body.scene_type,
+            confidence=1.0,
+            reason=reason,
+            locked=body.locked,
+            force_locked=True,
+        )
+        if res["updated_parts"] == 0 and res["skipped_locked"] == 0:
+            raise HTTPException(status_code=404, detail=f"未找到视频记录: {bvid}")
+        return {"status": "ok", **res}
 
     @router.post("/db/optimize", summary="大批量抓取后优化 FTS5 索引与回收 WAL")
     def optimize_db() -> Dict[str, Any]:

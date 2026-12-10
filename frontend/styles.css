@@ -949,6 +949,22 @@ body {
   font-weight: 500;
 }
 
+.badge-group {
+  background: #f3f1fc;
+  color: #4e3fa8;
+  border: 1px solid #d7cff7;
+  font-weight: 600;
+}
+
+.color-dot-group {
+  background: conic-gradient(var(--c-mumu) 0 90deg, var(--c-youyi) 90deg 180deg, var(--c-tiandou) 180deg 270deg, var(--c-lian) 270deg 360deg);
+}
+
+.member-avatar-group {
+  background: linear-gradient(135deg, #7c6fd6 0%, #5b50b5 100%) !important;
+  color: #ffffff !important;
+}
+
 .hit-card.is-external {
   border-left: 3px solid #cbd3e0;
   background: #fcfcfb;

@@ -2593,3 +2593,196 @@ def test_manual_backfill_two_layer_dedup_staging_and_resolve(tmp_path: Path) -> 
     assert loc_client.post(
         "/api/v1/admin/videos/backfill/resolve", json={"action": "discard"}
     ).status_code == 400
+
+
+def test_voiceprint_group_tagging_strict_parallel_search_and_admin_lock(tmp_path: Path) -> None:
+    from sixiwanzi_corpus.db import SubtitleRow, VideoRecord
+    from sixiwanzi_corpus.voiceprint import classify_part_stream_scene, recompute_group_scene_tags
+
+    # 1. 单元测试分类器：真双播 / 单播低分混淆 / 单播看队友短切片 / 非频道主主导双播
+    # (a) 真双播：沐霂 + 恬豆跨 6 个 5 分钟桶交替对话
+    duo_rows = []
+    for bkt in range(6):
+        base = bkt * 300.0 + 10.0
+        for j in range(6):
+            duo_rows.append((base + j * 12.0, "host", "沐霂", 0.72))
+            duo_rows.append((base + j * 12.0 + 6.0, "host", "恬豆", 0.71))
+    res_duo = classify_part_stream_scene(duo_rows, up_name="沐霂", title="【直播回放】随便聊聊", duration_sec=3600)
+    assert res_duo["scene_type"] == "group"
+    assert res_duo["rule"] == "vp_strong"
+    assert set(res_duo["participants"]) >= {"沐霂", "恬豆"}
+
+    # (b) 单播 + 跨成员低分混淆（<0.65 不计入高置信）
+    solo_noisy_rows = [(i * 15.0, "host", "沐霂", 0.72) for i in range(80)]
+    solo_noisy_rows += [(i * 15.0 + 5.0, "host", "恬豆", 0.58) for i in range(40)]
+    res_solo_noisy = classify_part_stream_scene(solo_noisy_rows, up_name="沐霂", title="【直播回放】日常杂谈", duration_sec=3600)
+    assert res_solo_noisy["scene_type"] == "solo"
+
+    # (c) 单播看队友短切片：虽然队友有 30 句 >=0.70 真原声，但全集中在同一个 5 分钟桶内
+    watch_clip_rows = [(i * 20.0, "host", "梨安", 0.72) for i in range(120)]
+    watch_clip_rows += [(600.0 + i * 4.0, "host", "沐霂", 0.74) for i in range(30)]
+    res_watch = classify_part_stream_scene(watch_clip_rows, up_name="梨安", title="【直播回放】边吃边看", duration_sec=3600)
+    assert res_watch["scene_type"] == "solo"
+
+    # (d) 非频道主主导双播（梨安账号，恬豆麦更响）
+    non_owner_rows = []
+    for bkt in range(6):
+        base = bkt * 300.0 + 10.0
+        for j in range(10):
+            non_owner_rows.append((base + j * 10.0, "host", "恬豆", 0.73))
+        for j in range(3):
+            non_owner_rows.append((base + j * 25.0 + 5.0, "host", "梨安", 0.68))
+    res_non_owner = classify_part_stream_scene(non_owner_rows, up_name="梨安", title="【直播回放】生灵重塑", duration_sec=3600)
+    assert res_non_owner["scene_type"] == "group"
+
+    # 2. 端到端数据库批量打标 + scene_locked 保护 + 严格并列搜索 + admin 手动覆写与公网隔离
+    db_file = tmp_path / "group_scene.db"
+    db = CorpusDB(db_file)
+    db.init_db()
+
+    # 视频 1：沐霂单播
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1SOLOMM001",
+            page=1,
+            up_name="沐霂",
+            title="【直播回放】沐霂单播杂谈",
+            pub_date="2026-12-01",
+            duration_sec=3600,
+            subtitle_status="ok",
+            voiceprint_status="done",
+            scene_type="unknown",
+        ),
+        [
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1SOLOMM001",
+                page=1,
+                pub_date="2026-12-01",
+                start_sec=i * 20.0,
+                end_sec=i * 20.0 + 3.0,
+                content=f"团播标签测试句子沐霂单播{i}",
+                speaker_label="host",
+                speaker_name="沐霂",
+                speaker_sim=0.73,
+            )
+            for i in range(40)
+        ],
+    )
+    # 视频 2：沐霂账号上传的团播（原错标为 solo，应被覆盖为 group）
+    group_subs = []
+    for idx, (t, lbl, sp, sim) in enumerate(duo_rows):
+        group_subs.append(
+            SubtitleRow(
+                up_name="沐霂",
+                bvid="BV1GRPMM0001",
+                page=1,
+                pub_date="2026-12-02",
+                start_sec=t,
+                end_sec=t + 3.0,
+                content=f"团播标签测试句子多人联动{idx}",
+                speaker_label=lbl,
+                speaker_name=sp,
+                speaker_sim=sim,
+            )
+        )
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1GRPMM0001",
+            page=1,
+            up_name="沐霂",
+            title="【直播回放】四禧丸子一起玩",
+            pub_date="2026-12-02",
+            duration_sec=3600,
+            subtitle_status="ok",
+            voiceprint_status="done",
+            scene_type="solo",
+        ),
+        group_subs,
+    )
+    # 视频 3：梨安单播
+    db.save_video_and_subtitles(
+        VideoRecord(
+            bvid="BV1SOLOLA001",
+            page=1,
+            up_name="梨安",
+            title="【直播回放】梨安单播",
+            pub_date="2026-12-03",
+            duration_sec=3600,
+            subtitle_status="ok",
+            voiceprint_status="done",
+            scene_type="unknown",
+        ),
+        [
+            SubtitleRow(
+                up_name="梨安",
+                bvid="BV1SOLOLA001",
+                page=1,
+                pub_date="2026-12-03",
+                start_sec=i * 20.0,
+                end_sec=i * 20.0 + 3.0,
+                content=f"团播标签测试句子梨安单播{i}",
+                speaker_label="host",
+                speaker_name="梨安",
+                speaker_sim=0.74,
+            )
+            for i in range(30)
+        ],
+    )
+
+    rep = recompute_group_scene_tags(db, dry_run=False)
+    assert rep["group_parts"] == 1
+    assert rep["solo_parts"] == 2
+    assert db.get_video("BV1GRPMM0001", 1)["scene_type"] == "group"
+    assert db.get_video("BV1SOLOMM001", 1)["scene_type"] == "solo"
+    assert db.get_video("BV1SOLOLA001", 1)["scene_type"] == "solo"
+
+    pub_client = TestClient(create_app(db_path=db_file, enable_admin=False))
+    loc_client = TestClient(create_app(db_path=db_file, enable_admin=True))
+
+    # 统计接口应返回 group_parts / group_lines 与按成员 solo_parts
+    st = pub_client.get("/api/v1/stats").json()
+    assert st["group_parts"] == 1
+    assert st["group_lines"] == len(group_subs)
+    mm_stat = next(x for x in st["by_up"] if x["up_name"] == "沐霂")
+    assert mm_stat["solo_parts"] == 1
+    assert mm_stat["solo_lines"] == 40
+
+    # 严格并列搜索语义校验
+    # (1) 仅选团播：只命中 BV1GRPMM0001
+    r_grp = pub_client.get("/api/v1/search", params={"q": "团播标签测试句子", "scene_type": "group"}).json()
+    assert r_grp["pagination"]["total"] == len(group_subs)
+    assert all(it["scene_type"] == "group" for it in r_grp["items"])
+
+    # (2) 仅选沐霂（单播）：只命中 BV1SOLOMM001，不含沐霂账号的团播
+    r_mm_solo = pub_client.get(
+        "/api/v1/search", params={"q": "团播标签测试句子", "up_name": "沐霂", "scene_type": "solo"}
+    ).json()
+    assert r_mm_solo["pagination"]["total"] == 40
+    assert {it["bvid"] for it in r_mm_solo["items"]} == {"BV1SOLOMM001"}
+
+    # (3) 严格并列多选：梨安 + 团播 = 梨安单播 (30) ∪ 全部团播 (72)
+    r_union = pub_client.get(
+        "/api/v1/search", params={"q": "团播标签测试句子", "up_name": "梨安,团播"}
+    ).json()
+    assert r_union["pagination"]["total"] == 30 + len(group_subs)
+
+    # (4) 兼容旧调用：仅传 up_name=沐霂 不传 scene_type -> 返回沐霂账号全部分 P
+    r_legacy = pub_client.get("/api/v1/search", params={"q": "团播标签测试句子", "up_name": "沐霂"}).json()
+    assert r_legacy["pagination"]["total"] == 40 + len(group_subs)
+
+    # 3. 人工覆写单播/团播标签并锁定，公网必须 404，重算不得覆盖锁定项
+    assert pub_client.patch(
+        "/api/v1/admin/videos/BV1SOLOLA001/scene", json={"page": 1, "scene_type": "group", "locked": True}
+    ).status_code == 404
+    r_patch = loc_client.patch(
+        "/api/v1/admin/videos/BV1SOLOLA001/scene",
+        json={"page": 1, "scene_type": "group", "locked": True, "note": "外部嘉宾连麦"},
+    )
+    assert r_patch.status_code == 200
+    assert db.get_video("BV1SOLOLA001", 1)["scene_type"] == "group"
+    assert db.get_video("BV1SOLOLA001", 1)["scene_locked"] == 1
+
+    rep2 = recompute_group_scene_tags(db, dry_run=False)
+    assert rep2["skipped_locked"] == 1
+    assert db.get_video("BV1SOLOLA001", 1)["scene_type"] == "group"

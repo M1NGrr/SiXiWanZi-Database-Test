@@ -471,13 +471,25 @@ class CorpusDB:
                     SELECT up_name,
                            COUNT(*) AS video_parts,
                            SUM(CASE WHEN subtitle_status = 'ok' THEN 1 ELSE 0 END) AS ok_parts,
-                           COALESCE(SUM(line_count), 0) AS subtitle_lines
+                           COALESCE(SUM(line_count), 0) AS subtitle_lines,
+                           SUM(CASE WHEN subtitle_status = 'ok' AND is_visible = 1 AND scene_type != 'group' THEN 1 ELSE 0 END) AS solo_parts,
+                           COALESCE(SUM(CASE WHEN subtitle_status = 'ok' AND is_visible = 1 AND scene_type != 'group' THEN line_count ELSE 0 END), 0) AS solo_lines
                       FROM videos
                      GROUP BY up_name
                      ORDER BY subtitle_lines DESC, up_name ASC
                     """
                 ).fetchall()
             ]
+            group_summary = conn.execute(
+                """
+                SELECT COUNT(*) AS group_parts,
+                       COALESCE(SUM(line_count), 0) AS group_lines
+                  FROM videos
+                 WHERE subtitle_status = 'ok'
+                   AND is_visible = 1
+                   AND scene_type = 'group'
+                """
+            ).fetchone()
             date_range = conn.execute(
                 """
                 SELECT MIN(pub_date) AS min_date,
@@ -541,7 +553,76 @@ class CorpusDB:
             ),
             "latest_video": latest_video,
             "by_up": by_up,
+            "group_parts": int(group_summary["group_parts"] or 0) if group_summary else 0,
+            "group_lines": int(group_summary["group_lines"] or 0) if group_summary else 0,
         }
+
+    def update_part_scene_type(
+        self,
+        bvid: str,
+        page: Optional[int],
+        scene_type: str,
+        *,
+        confidence: float = 0.0,
+        reason: str = "",
+        locked: Optional[bool] = None,
+        force_locked: bool = False,
+    ) -> Dict[str, Any]:
+        """更新单个分 P 或整部 BV 的单播/团播标签（同步 videos 与 subtitles.scene_type），默认保护 scene_locked=1."""
+        norm_scene = (scene_type or "").strip().lower()
+        if norm_scene not in ("solo", "group", "unknown"):
+            raise ValueError(f"无效的直播形式标签: {scene_type!r}（仅支持 solo / group / unknown）")
+        conf_val = round(max(0.0, min(1.0, float(confidence))), 4)
+        reason_text = str(reason or "")
+        allow_override_locked = force_locked or (locked is not None)
+
+        with self.session() as conn:
+            if page is None:
+                rows = conn.execute(
+                    "SELECT page, scene_type, scene_locked FROM videos WHERE bvid = ? ORDER BY page ASC",
+                    (bvid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT page, scene_type, scene_locked FROM videos WHERE bvid = ? AND page = ?",
+                    (bvid, int(page)),
+                ).fetchall()
+            if not rows:
+                return {"bvid": bvid, "page": page, "updated_parts": 0, "skipped_locked": 0, "scene_type": norm_scene}
+
+            updated_parts = 0
+            skipped_locked = 0
+            for r in rows:
+                pg = int(r["page"])
+                is_locked = int(r["scene_locked"] or 0) == 1
+                if is_locked and not allow_override_locked:
+                    skipped_locked += 1
+                    continue
+                new_locked = int(bool(locked)) if locked is not None else int(r["scene_locked"] or 0)
+                conn.execute(
+                    """
+                    UPDATE videos
+                       SET scene_type = ?,
+                           scene_confidence = ?,
+                           scene_reason = ?,
+                           scene_locked = ?,
+                           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE bvid = ? AND page = ?
+                    """,
+                    (norm_scene, conf_val, reason_text, new_locked, bvid, pg),
+                )
+                conn.execute(
+                    "UPDATE subtitles SET scene_type = ? WHERE bvid = ? AND page = ?",
+                    (norm_scene, bvid, pg),
+                )
+                updated_parts += 1
+            return {
+                "bvid": bvid,
+                "page": int(page) if page is not None else None,
+                "scene_type": norm_scene,
+                "updated_parts": updated_parts,
+                "skipped_locked": skipped_locked,
+            }
 
     def update_part_voiceprint_scores(
         self,

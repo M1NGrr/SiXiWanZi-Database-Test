@@ -1191,13 +1191,16 @@ def _score_prefetched_part(
         status="done",
         extra_meta_json=merged_extra_meta_json,
     )
+    scene_res = refresh_part_group_scene_tag(db, bvid, page)
+    scene_tag = str(scene_res.get("scene_type") or "unknown") if scene_res else "unknown"
     elapsed_inf = round(time.perf_counter() - t_inf, 2)
     if progress_cb:
         m_str = ", ".join(f"{k}={v}" for k, v in sorted(by_member.items(), key=lambda kv: kv[1], reverse=True))
         song_sv_str = f", 歌曲声纹 {song_intervals_scored} 段" if song_intervals_scored else ""
+        scene_str = ", 团播" if scene_tag == "group" else ""
         progress_cb(
             f"[OK] {up_name} {bvid} P{page}: host={n_host}, mixed={n_mixed}, external={n_ext} "
-            f"({m_str or '无成员命中'}{song_sv_str} | 共 {len(sub_rows)} 条, 预取 {elapsed_dl:.1f}s, 推理+落库 {elapsed_inf:.2f}s)"
+            f"({m_str or '无成员命中'}{song_sv_str}{scene_str} | 共 {len(sub_rows)} 条, 预取 {elapsed_dl:.1f}s, 推理+落库 {elapsed_inf:.2f}s)"
         )
     return {
         "bvid": bvid,
@@ -1208,6 +1211,7 @@ def _score_prefetched_part(
         "mixed": n_mixed,
         "external": n_ext,
         "by_member": by_member,
+        "scene_type": scene_tag,
         "song_intervals_scored": song_intervals_scored,
         "elapsed_sec": round(elapsed_dl + elapsed_inf, 2),
     }
@@ -1613,3 +1617,383 @@ def run_voiceprint_scoring(
 
     summary.elapsed_sec = round(time.perf_counter() - t_all, 2)
     return summary
+
+
+# ---------------------------------------------------------------------------
+# 基于已入库四成员高置信声纹的单播 (solo) / 团播 (group) 自动识别
+# ---------------------------------------------------------------------------
+
+GROUP_TAG_LABEL = "团播"
+_EXPLICIT_GROUP_TITLE_RE = re.compile(r"团播|双播|三播|四播|四连坐|联动|连麦", re.IGNORECASE)
+
+
+def classify_part_stream_scene(
+    rows: Sequence[Tuple[float, str, str, Optional[float]]],
+    *,
+    up_name: str,
+    title: str = "",
+    duration_sec: int = 0,
+) -> Dict[str, Any]:
+    """基于单个分 P 已打分的字幕声纹结果，判定该分 P 属于单播 (solo) 还是队内 ≥2 人团播 (group).
+
+    输入 rows 元素为 (start_sec, speaker_label, speaker_name, speaker_sim)，建议按 start_sec 升序。
+    采用四条高准度规则（避免单播跨成员低分混淆与看队友切片误判）：
+      1) vp_strong        : 高置信(>=0.65)第二说话人 >=25 句、>=0.70 >=3 句、占比 >=14%、跨多个 5 分钟桶且 60s 话轮交替 >=4；
+      2) vp_banter        : 第二说话人 >=35 句、>=0.70 >=10 句、占比 >=10.5%、跨 >=5 桶且 30s 密集话轮交替 >=20；
+      3) vp_non_owner_dom : 非频道归属成员成为 #1 高置信说话人（>=40 句且跨多桶），同时另一成员/归属成员持续发声且存在交替；
+      4) title_vp_confirm : 标题明确含 团播/双播/三播/四播/四连坐/联动/连麦（不含 3D）且声纹二次确认。
+    """
+    hi65: Dict[str, int] = defaultdict(int)
+    hi70: Dict[str, int] = defaultdict(int)
+    buckets_5m: Dict[str, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    sw30: Dict[Tuple[str, str], int] = defaultdict(int)
+    sw60: Dict[Tuple[str, str], int] = defaultdict(int)
+    prev: Optional[Tuple[float, str]] = None
+
+    ordered_rows = sorted(rows, key=lambda r: float(r[0] or 0.0))
+    for start_sec, lbl, sp, sim in ordered_rows:
+        if lbl != "host" or not sp or sim is None:
+            continue
+        sim_f = float(sim)
+        if sim_f < 0.65:
+            continue
+        t_sec = float(start_sec or 0.0)
+        hi65[sp] += 1
+        if sim_f >= 0.70:
+            hi70[sp] += 1
+        buckets_5m[sp][int(max(0.0, t_sec) // 300)] += 1
+        if prev is not None and prev[1] != sp:
+            dt = t_sec - prev[0]
+            if 0.0 <= dt <= 60.0:
+                pair = (prev[1], sp) if prev[1] < sp else (sp, prev[1])
+                sw60[pair] += 1
+                if dt <= 30.0:
+                    sw30[pair] += 1
+        prev = (t_sec, sp)
+
+    tot65 = sum(hi65.values())
+    ranked = sorted(hi65.items(), key=lambda kv: (-kv[1], kv[0]))
+    if len(ranked) < 2 or tot65 < 20:
+        return {
+            "scene_type": "solo",
+            "confidence": 0.9 if tot65 >= 20 else 0.5,
+            "rule": "single_or_short",
+            "participants": [ranked[0][0]] if ranked else ([up_name] if up_name else []),
+            "stats": {"tot65": tot65, "top": ranked[:3]},
+        }
+
+    sp1, n1 = ranked[0]
+    sp2, n2 = ranked[1]
+    h70_2 = int(hi70.get(sp2, 0))
+    r2 = n2 / float(tot65)
+    dur_min = max(1.0, float(duration_sec or 0) / 60.0)
+    eff_bkt = 4 if dur_min >= 35.0 else (3 if dur_min >= 20.0 else 2)
+
+    def _active_bkts(member: str) -> int:
+        return sum(1 for cnt in buckets_5m.get(member, {}).values() if cnt >= 2)
+
+    b1 = _active_bkts(sp1)
+    b2 = _active_bkts(sp2)
+    b_up = _active_bkts(up_name)
+    sw30_2 = sum(cnt for pair, cnt in sw30.items() if sp2 in pair)
+    sw60_2 = sum(cnt for pair, cnt in sw60.items() if sp2 in pair)
+
+    participants = [
+        sp
+        for sp, cnt in ranked
+        if cnt >= 15 and (cnt / float(tot65)) >= 0.08 and _active_bkts(sp) >= max(2, eff_bkt - 1)
+    ]
+    if not participants:
+        participants = [sp1]
+
+    stats = {
+        "tot65": tot65,
+        "r2": round(r2, 4),
+        "n1": n1,
+        "n2": n2,
+        "h70_2": h70_2,
+        "b1": b1,
+        "b2": b2,
+        "sw30": sw30_2,
+        "sw60": sw60_2,
+        "top": [[sp, cnt] for sp, cnt in ranked[:4]],
+    }
+
+    if n2 >= 25 and h70_2 >= 3 and r2 >= 0.14 and b2 >= eff_bkt and sw60_2 >= 4:
+        return {
+            "scene_type": "group",
+            "confidence": round(min(0.99, 0.70 + r2), 4),
+            "rule": "vp_strong",
+            "participants": participants if len(participants) >= 2 else [sp1, sp2],
+            "stats": stats,
+        }
+    if n2 >= 35 and h70_2 >= 10 and r2 >= 0.105 and b2 >= max(eff_bkt, 5) and sw30_2 >= 20:
+        return {
+            "scene_type": "group",
+            "confidence": round(min(0.95, 0.65 + r2), 4),
+            "rule": "vp_banter",
+            "participants": participants if len(participants) >= 2 else [sp1, sp2],
+            "stats": stats,
+        }
+    if (
+        up_name
+        and sp1 != up_name
+        and n1 >= 40
+        and b1 >= eff_bkt
+        and ((hi65.get(up_name, 0) >= 15 and b_up >= 3) or (n2 >= 20 and b2 >= 3))
+        and sw60_2 >= 5
+    ):
+        part_list = list(dict.fromkeys([sp1, up_name, *participants]))
+        return {
+            "scene_type": "group",
+            "confidence": 0.92,
+            "rule": "vp_non_owner_dom",
+            "participants": part_list[:4],
+            "stats": stats,
+        }
+    if _EXPLICIT_GROUP_TITLE_RE.search(title or "") and n2 >= 15 and r2 >= 0.08 and b2 >= 3 and sw60_2 >= 5:
+        return {
+            "scene_type": "group",
+            "confidence": 0.85,
+            "rule": "title_vp_confirm",
+            "participants": participants if len(participants) >= 2 else [sp1, sp2],
+            "stats": stats,
+        }
+
+    return {
+        "scene_type": "solo",
+        "confidence": round(max(0.55, 1.0 - r2), 4),
+        "rule": "solo",
+        "participants": [up_name or sp1],
+        "stats": stats,
+    }
+
+
+def refresh_part_group_scene_tag(
+    db: CorpusDB,
+    bvid: str,
+    page: int,
+    *,
+    force_locked: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """对单个已完成声纹打分的分 P 即时重算单播/团播标签并落库（自动跳过 scene_locked=1）."""
+    vid = db.get_video(bvid, page)
+    if not vid:
+        return None
+    if int(vid.get("scene_locked") or 0) == 1 and not force_locked:
+        return {
+            "bvid": bvid,
+            "page": int(page),
+            "scene_type": str(vid.get("scene_type") or "unknown"),
+            "skipped_locked": True,
+        }
+    with db.session() as conn:
+        rows = conn.execute(
+            """
+            SELECT start_sec, speaker_label, speaker_name, speaker_sim
+              FROM subtitles
+             WHERE bvid = ? AND page = ?
+               AND speaker_label = 'host'
+               AND speaker_name != ''
+               AND speaker_sim >= 0.65
+             ORDER BY start_sec ASC, id ASC
+            """,
+            (bvid, int(page)),
+        ).fetchall()
+    res = classify_part_stream_scene(
+        [(float(r["start_sec"]), str(r["speaker_label"]), str(r["speaker_name"]), float(r["speaker_sim"])) for r in rows],
+        up_name=str(vid.get("up_name") or ""),
+        title=str(vid.get("title") or ""),
+        duration_sec=int(vid.get("duration_sec") or 0),
+    )
+    reason_payload = json.dumps(
+        {
+            "rule": res["rule"],
+            "participants": res["participants"],
+            "stats": res["stats"],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    db.update_part_scene_type(
+        bvid,
+        int(page),
+        res["scene_type"],
+        confidence=float(res["confidence"]),
+        reason=reason_payload,
+        force_locked=force_locked,
+    )
+    return {"bvid": bvid, "page": int(page), **res}
+
+
+def recompute_group_scene_tags(
+    db: CorpusDB,
+    *,
+    bvid: Optional[str] = None,
+    page: Optional[int] = None,
+    dry_run: bool = False,
+    force_locked: bool = False,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> Dict[str, Any]:
+    """一次扫描全库（或指定 BV/分P）已完成声纹的分 P，批量计算并写回 solo/group 标签."""
+    t0 = time.perf_counter()
+    where_v = ["subtitle_status = 'ok'", "voiceprint_status = 'done'"]
+    params_v: List[Any] = []
+    if bvid:
+        where_v.append("bvid = ?")
+        params_v.append(bvid.strip())
+    if page is not None:
+        where_v.append("page = ?")
+        params_v.append(int(page))
+
+    with db.session() as conn:
+        vrows = conn.execute(
+            f"""
+            SELECT bvid, page, up_name, title, duration_sec, scene_type, scene_locked
+              FROM videos
+             WHERE {' AND '.join(where_v)}
+             ORDER BY pub_date DESC, bvid ASC, page ASC
+            """,
+            params_v,
+        ).fetchall()
+        vmeta: Dict[Tuple[str, int], Dict[str, Any]] = {
+            (str(r["bvid"]), int(r["page"])): dict(r) for r in vrows
+        }
+        if not vmeta:
+            return {
+                "total_parts": 0,
+                "group_parts": 0,
+                "solo_parts": 0,
+                "skipped_locked": 0,
+                "updated_parts": 0,
+                "dry_run": dry_run,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+
+        sub_where = ["speaker_label = 'host'", "speaker_name != ''", "speaker_sim >= 0.65"]
+        sub_params: List[Any] = []
+        if bvid:
+            sub_where.append("bvid = ?")
+            sub_params.append(bvid.strip())
+        if page is not None:
+            sub_where.append("page = ?")
+            sub_params.append(int(page))
+
+        by_part_rows: Dict[Tuple[str, int], List[Tuple[float, str, str, float]]] = defaultdict(list)
+        cur = conn.execute(
+            f"""
+            SELECT bvid, page, start_sec, speaker_label, speaker_name, speaker_sim
+              FROM subtitles
+             WHERE {' AND '.join(sub_where)}
+             ORDER BY bvid ASC, page ASC, start_sec ASC, id ASC
+            """,
+            sub_params,
+        )
+        for r in cur:
+            k = (str(r["bvid"]), int(r["page"]))
+            if k in vmeta:
+                by_part_rows[k].append(
+                    (float(r["start_sec"]), str(r["speaker_label"]), str(r["speaker_name"]), float(r["speaker_sim"]))
+                )
+
+    group_parts = 0
+    solo_parts = 0
+    skipped_locked = 0
+    updated_parts = 0
+    reasons: Dict[str, int] = defaultdict(int)
+    group_by_up: Dict[str, int] = defaultdict(int)
+    transitions: Dict[str, int] = defaultdict(int)
+    group_bvids: set[str] = set()
+    sample_groups: List[Dict[str, Any]] = []
+    pending_updates: List[Tuple[str, int, str, float, str]] = []
+
+    for k, meta in vmeta.items():
+        if int(meta.get("scene_locked") or 0) == 1 and not force_locked:
+            skipped_locked += 1
+            cur_st = str(meta.get("scene_type") or "unknown")
+            if cur_st == "group":
+                group_parts += 1
+                group_bvids.add(k[0])
+                group_by_up[str(meta["up_name"])] += 1
+            else:
+                solo_parts += 1
+            continue
+
+        res = classify_part_stream_scene(
+            by_part_rows.get(k, ()),
+            up_name=str(meta["up_name"]),
+            title=str(meta["title"] or ""),
+            duration_sec=int(meta["duration_sec"] or 0),
+        )
+        new_st = str(res["scene_type"])
+        old_st = str(meta.get("scene_type") or "unknown")
+        transitions[f"{old_st}->{new_st}"] += 1
+        reasons[str(res["rule"])] += 1
+        if new_st == "group":
+            group_parts += 1
+            group_bvids.add(k[0])
+            group_by_up[str(meta["up_name"])] += 1
+            if len(sample_groups) < 12:
+                sample_groups.append(
+                    {
+                        "bvid": k[0],
+                        "page": k[1],
+                        "up_name": str(meta["up_name"]),
+                        "rule": res["rule"],
+                        "participants": res["participants"],
+                        "title": str(meta["title"] or "")[:50],
+                    }
+                )
+        else:
+            solo_parts += 1
+
+        reason_json = json.dumps(
+            {
+                "rule": res["rule"],
+                "participants": res["participants"],
+                "stats": res["stats"],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        pending_updates.append((k[0], k[1], new_st, float(res["confidence"]), reason_json))
+
+    if not dry_run and pending_updates:
+        batch_size = 200
+        for off in range(0, len(pending_updates), batch_size):
+            chunk = pending_updates[off : off + batch_size]
+            with db.session() as conn:
+                for cur_bvid, cur_page, new_st, conf_val, reason_json in chunk:
+                    conn.execute(
+                        """
+                        UPDATE videos
+                           SET scene_type = ?,
+                               scene_confidence = ?,
+                               scene_reason = ?,
+                               updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                         WHERE bvid = ? AND page = ?
+                        """,
+                        (new_st, round(conf_val, 4), reason_json, cur_bvid, cur_page),
+                    )
+                    conn.execute(
+                        "UPDATE subtitles SET scene_type = ? WHERE bvid = ? AND page = ?",
+                        (new_st, cur_bvid, cur_page),
+                    )
+                    updated_parts += 1
+            if progress_cb:
+                progress_cb(f"已更新单播/团播标签: {min(off + batch_size, len(pending_updates))}/{len(pending_updates)} 分 P")
+
+    return {
+        "total_parts": len(vmeta),
+        "group_parts": group_parts,
+        "group_bvids": len(group_bvids),
+        "solo_parts": solo_parts,
+        "skipped_locked": skipped_locked,
+        "updated_parts": updated_parts,
+        "dry_run": dry_run,
+        "reasons": dict(reasons),
+        "group_by_up": dict(group_by_up),
+        "transitions": dict(transitions),
+        "sample_groups": sample_groups,
+        "elapsed_sec": round(time.perf_counter() - t0, 2),
+    }
