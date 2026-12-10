@@ -219,16 +219,18 @@ def serialize_song_intervals(intervals: Sequence[Any]) -> List[Dict[str, Any]]:
                 }
             )
         elif isinstance(iv, dict):
-            out.append(
-                {
-                    "start_sec": round(float(iv.get("start_sec", 0.0)), 2),
-                    "end_sec": round(float(iv.get("end_sec", 0.0)), 2),
-                    "kind": str(iv.get("kind") or "instrumental"),
-                    "avg_singing": round(float(iv.get("avg_singing", 0.0)), 4),
-                    "avg_music": round(float(iv.get("avg_music", 0.0)), 4),
-                    "avg_speech": round(float(iv.get("avg_speech", 0.0)), 4),
-                }
-            )
+            item: Dict[str, Any] = {
+                "start_sec": round(float(iv.get("start_sec", 0.0)), 2),
+                "end_sec": round(float(iv.get("end_sec", 0.0)), 2),
+                "kind": str(iv.get("kind") or "instrumental"),
+                "avg_singing": round(float(iv.get("avg_singing", 0.0)), 4),
+                "avg_music": round(float(iv.get("avg_music", 0.0)), 4),
+                "avg_speech": round(float(iv.get("avg_speech", 0.0)), 4),
+            }
+            for sv_k in ("sv_windows", "sv_host_ratio", "sv_avg_sim", "sv_max_sim", "sv_singers"):
+                if sv_k in iv and iv[sv_k] is not None:
+                    item[sv_k] = iv[sv_k]
+            out.append(item)
         elif isinstance(iv, (tuple, list)) and len(iv) >= 2:
             out.append(
                 {

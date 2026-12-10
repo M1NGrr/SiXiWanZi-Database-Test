@@ -280,6 +280,141 @@ def classify_utterance_scores(
     return items
 
 
+def _parse_song_intervals_from_meta(raw_extra_meta: Any) -> Optional[List[Dict[str, Any]]]:
+    """从 videos.extra_meta 解析 AST 持久化的 song_intervals 列表（旧存量无该键时返回 None）."""
+    if raw_extra_meta is None:
+        return None
+    if isinstance(raw_extra_meta, dict):
+        meta = raw_extra_meta
+    elif isinstance(raw_extra_meta, str) and raw_extra_meta.strip():
+        try:
+            parsed = json.loads(raw_extra_meta)
+            meta = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return None
+    else:
+        return None
+    if "song_intervals" not in meta:
+        return None
+    val = meta.get("song_intervals")
+    if not isinstance(val, list):
+        return None
+    return [dict(x) for x in val if isinstance(x, dict) and "start_sec" in x and "end_sec" in x]
+
+
+def sample_song_interval_windows(
+    start_sec: float,
+    end_sec: float,
+    *,
+    win_sec: float = 4.0,
+    max_windows: int = 10,
+    edge_pad_sec: float = 12.0,
+) -> List[Tuple[float, float]]:
+    """在单段歌曲区间内避开前奏/尾奏均匀采样若干短窗，用于 CAM++ 声纹识别."""
+    st = float(start_sec)
+    ed = float(end_sec)
+    dur = ed - st
+    if dur < 1.5:
+        return []
+    eff_win = min(float(win_sec), dur)
+    # 歌曲较短时按比例收缩首尾避让区，保证至少采到核心人声段
+    pad = min(float(edge_pad_sec), max(0.0, (dur - eff_win) * 0.18))
+    core_st = st + pad
+    core_ed = ed - pad
+    span = core_ed - core_st
+    if span <= eff_win + 0.5:
+        mid = 0.5 * (st + ed)
+        w0 = max(st, mid - 0.5 * eff_win)
+        w1 = min(ed, w0 + eff_win)
+        return [(round(w0, 2), round(w1, 2))]
+
+    n_win = max(1, min(int(max_windows), int(span // (eff_win * 1.5)) + 1))
+    if n_win == 1:
+        mid = 0.5 * (core_st + core_ed)
+        return [(round(mid - 0.5 * eff_win, 2), round(mid + 0.5 * eff_win, 2))]
+
+    step = (span - eff_win) / (n_win - 1)
+    windows: List[Tuple[float, float]] = []
+    for i in range(n_win):
+        w0 = core_st + i * step
+        w1 = min(core_ed, w0 + eff_win)
+        if w1 - w0 >= 1.2:
+            windows.append((round(w0, 2), round(w1, 2)))
+    return windows
+
+
+def summarize_song_interval_voiceprint(
+    window_sims: Sequence[Sequence[float]],
+    member_names: Sequence[str],
+    thrs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """汇总某段歌曲全部采样窗的 CAM++ 成员相似度，判定是否为主播演唱及歌手列表."""
+    n = len(window_sims)
+    if n == 0 or not member_names:
+        return {
+            "sv_windows": 0,
+            "sv_host_ratio": 0.0,
+            "sv_avg_sim": 0.0,
+            "sv_max_sim": 0.0,
+            "sv_singers": [],
+        }
+
+    eff_thrs = thrs or DEFAULT_THRESHOLDS
+    default_host_thr = float(eff_thrs.get("host_thr", DEFAULT_THRESHOLDS["host_thr"]))
+    pm = eff_thrs.get("per_member") if isinstance(eff_thrs.get("per_member"), dict) else {}
+
+    def _host_thr(m_name: str) -> float:
+        cfg = pm.get(m_name)
+        if isinstance(cfg, dict) and "host_thr" in cfg:
+            return float(cfg["host_thr"])
+        return default_host_thr
+
+    best_sims: List[float] = []
+    host_hits = 0
+    singer_counts: Dict[str, int] = {}
+
+    for row in window_sims:
+        if not row:
+            continue
+        best_idx = 0
+        best_val = float(row[0])
+        for j in range(1, min(len(row), len(member_names))):
+            v = float(row[j])
+            if v > best_val:
+                best_val = v
+                best_idx = j
+        best_member = str(member_names[best_idx])
+        best_sims.append(best_val)
+        if best_val >= _host_thr(best_member):
+            host_hits += 1
+            singer_counts[best_member] = singer_counts.get(best_member, 0) + 1
+
+    valid_n = len(best_sims)
+    if valid_n == 0:
+        return {
+            "sv_windows": 0,
+            "sv_host_ratio": 0.0,
+            "sv_avg_sim": 0.0,
+            "sv_max_sim": 0.0,
+            "sv_singers": [],
+        }
+
+    # 至少命中 2 个窗，或当总窗数 <= 4 时命中 >= 1 窗，避免单窗偶然噪音污染歌手名单
+    min_singer_hits = 2 if valid_n >= 5 else 1
+    singers = [
+        name
+        for name, cnt in sorted(singer_counts.items(), key=lambda kv: kv[1], reverse=True)
+        if cnt >= min_singer_hits
+    ]
+    return {
+        "sv_windows": valid_n,
+        "sv_host_ratio": round(host_hits / valid_n, 3),
+        "sv_avg_sim": round(sum(best_sims) / valid_n, 4),
+        "sv_max_sim": round(max(best_sims), 4),
+        "sv_singers": singers,
+    }
+
+
 def _require_numpy():
     try:
         import numpy as np  # type: ignore
@@ -803,7 +938,7 @@ def list_voiceprint_targets(
         rows = conn.execute(
             f"""
             SELECT bvid, page, cid, up_name, title, part_title, pub_date,
-                   duration_sec, line_count, voiceprint_status
+                   duration_sec, line_count, voiceprint_status, extra_meta
               FROM videos
              WHERE {' AND '.join(clauses)}
              ORDER BY pub_date DESC, bvid DESC, page ASC
@@ -837,26 +972,36 @@ def _score_prefetched_part(
     mono: Any = None,
     sr: int = 16000,
     elapsed_dl: float = 0.0,
+    raw_extra_meta: Optional[Any] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> Dict[str, Any]:
-    """执行单分 P 的批量声纹推理、三段式分类与原子落库."""
+    """执行单分 P 的批量声纹推理、三段式分类、可选 AST 歌曲区间声纹回填与原子落库."""
     np = _require_numpy()
     t_inf = time.perf_counter()
     scored_items: List[Dict[str, Any]] = []
+    song_intervals = _parse_song_intervals_from_meta(raw_extra_meta)
+    song_sims_by_iv: Dict[int, List[List[float]]] = defaultdict(list)
 
     if engine_kind == "onnx_gpu":
         if precomputed_pack is None:
-            precomputed_pack = _prepare_part_fbanks(mono, sr, sub_rows)
+            precomputed_pack = _prepare_part_fbanks(mono, sr, sub_rows, song_intervals=song_intervals)
         whole_fbanks: List[Any] = precomputed_pack["whole_fbanks"]
         whole_meta: List[Tuple[int, float, float]] = precomputed_pack["whole_meta"]
         skip_meta: List[Tuple[int, float, float]] = precomputed_pack["skip_meta"]
         win_fbanks: List[Any] = precomputed_pack["win_fbanks"]
         win_owners: List[int] = precomputed_pack["win_owners"]
+        song_win_fbanks: List[Any] = precomputed_pack.get("song_win_fbanks") or []
+        song_win_owners: List[int] = precomputed_pack.get("song_win_owners") or []
 
         whole_embs = engine.compute_batch_from_fbanks(whole_fbanks, batch_size=batch_size)
         win_embs = (
             engine.compute_batch_from_fbanks(win_fbanks, batch_size=batch_size)
             if win_fbanks
+            else np.zeros((0, 192), dtype=np.float32)
+        )
+        song_win_embs = (
+            engine.compute_batch_from_fbanks(song_win_fbanks, batch_size=batch_size)
+            if song_win_fbanks
             else np.zeros((0, 192), dtype=np.float32)
         )
 
@@ -872,6 +1017,10 @@ def _score_prefetched_part(
             if len(win_embs)
             else np.zeros((0, len(member_names)), dtype=np.float32)
         )
+        if len(song_win_embs):
+            song_win_sims = reduce_prototype_sims(song_win_embs @ vp_mat.T, eff_owners, len(member_names))
+            for iv_idx, sim_row in zip(song_win_owners, song_win_sims.tolist()):
+                song_sims_by_iv[int(iv_idx)].append([float(v) for v in sim_row])
 
         # 聚合每个整句的滑窗峰值
         peak_by_owner: Dict[int, Tuple[float, str]] = {}
@@ -973,6 +1122,17 @@ def _score_prefetched_part(
                     "skip": False,
                 }
             )
+        if song_intervals and mono is not None:
+            eff_owners = proto_member_idx if proto_member_idx is not None else list(range(len(member_names)))
+            for iv_idx, iv in enumerate(song_intervals):
+                if str(iv.get("kind") or "song") == "instrumental":
+                    continue
+                for w0, w1 in sample_song_interval_windows(float(iv["start_sec"]), float(iv["end_sec"])):
+                    _, seg = _slice_mono(mono, sr, w0, w1, min_dur=1.4)
+                    w_emb = _compute_embedding(engine, seg, sr) if len(seg) > 0 else None
+                    if w_emb is not None:
+                        w_sims = reduce_prototype_sims(w_emb @ vp_mat.T, eff_owners, len(member_names))
+                        song_sims_by_iv[iv_idx].append([float(v) for v in w_sims.tolist()])
 
     valid_items = [x for x in scored_items if not x["skip"]]
     classify_utterance_scores(
@@ -1009,13 +1169,35 @@ def _score_prefetched_part(
         sim_out = float(it["sim_peak"]) if lbl == "mixed" else float(it["sim_mean"])
         updates.append((int(it["id"]), lbl, sim_out, spk_name))
 
-    db.update_part_voiceprint_scores(bvid, page, updates, status="done")
+    merged_extra_meta_json: Optional[str] = None
+    song_intervals_scored = 0
+    if song_intervals is not None and song_sims_by_iv:
+        from .song_filter import merge_song_intervals_into_extra_meta
+
+        updated_intervals: List[Dict[str, Any]] = []
+        for iv_idx, iv in enumerate(song_intervals):
+            iv_copy = dict(iv)
+            sims_for_iv = song_sims_by_iv.get(iv_idx)
+            if sims_for_iv:
+                iv_copy.update(summarize_song_interval_voiceprint(sims_for_iv, member_names, thrs))
+                song_intervals_scored += 1
+            updated_intervals.append(iv_copy)
+        merged_extra_meta_json = merge_song_intervals_into_extra_meta(raw_extra_meta, updated_intervals)
+
+    db.update_part_voiceprint_scores(
+        bvid,
+        page,
+        updates,
+        status="done",
+        extra_meta_json=merged_extra_meta_json,
+    )
     elapsed_inf = round(time.perf_counter() - t_inf, 2)
     if progress_cb:
         m_str = ", ".join(f"{k}={v}" for k, v in sorted(by_member.items(), key=lambda kv: kv[1], reverse=True))
+        song_sv_str = f", 歌曲声纹 {song_intervals_scored} 段" if song_intervals_scored else ""
         progress_cb(
             f"[OK] {up_name} {bvid} P{page}: host={n_host}, mixed={n_mixed}, external={n_ext} "
-            f"({m_str or '无成员命中'} | 共 {len(sub_rows)} 条, 预取 {elapsed_dl:.1f}s, 推理+落库 {elapsed_inf:.2f}s)"
+            f"({m_str or '无成员命中'}{song_sv_str} | 共 {len(sub_rows)} 条, 预取 {elapsed_dl:.1f}s, 推理+落库 {elapsed_inf:.2f}s)"
         )
     return {
         "bvid": bvid,
@@ -1026,12 +1208,19 @@ def _score_prefetched_part(
         "mixed": n_mixed,
         "external": n_ext,
         "by_member": by_member,
+        "song_intervals_scored": song_intervals_scored,
         "elapsed_sec": round(elapsed_dl + elapsed_inf, 2),
     }
 
 
-def _prepare_part_fbanks(mono: Any, sr: int, sub_rows: Sequence[Any]) -> Dict[str, Any]:
-    """在预取线程中并行提取单分 P 全部字幕与滑窗的 Kaldi 80 维 Fbank，随即释放大音频数组."""
+def _prepare_part_fbanks(
+    mono: Any,
+    sr: int,
+    sub_rows: Sequence[Any],
+    *,
+    song_intervals: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """在预取线程中并行提取单分 P 全部字幕、滑窗与可选 AST 歌曲区间的 Kaldi 80 维 Fbank，随即释放大音频数组."""
     win_n = int(1.5 * sr)
     hop_n = int(0.5 * sr)
     whole_fbanks: List[Any] = []
@@ -1039,6 +1228,8 @@ def _prepare_part_fbanks(mono: Any, sr: int, sub_rows: Sequence[Any]) -> Dict[st
     skip_meta: List[Tuple[int, float, float]] = []
     win_fbanks: List[Any] = []
     win_owners: List[int] = []
+    song_win_fbanks: List[Any] = []
+    song_win_owners: List[int] = []
 
     for r in sub_rows:
         sid = int(r["id"])
@@ -1060,12 +1251,25 @@ def _prepare_part_fbanks(mono: Any, sr: int, sub_rows: Sequence[Any]) -> Dict[st
                     win_fbanks.append(wf)
                     win_owners.append(owner_pos)
 
+    if song_intervals:
+        for iv_idx, iv in enumerate(song_intervals):
+            if str(iv.get("kind") or "song") == "instrumental":
+                continue
+            for w0, w1 in sample_song_interval_windows(float(iv["start_sec"]), float(iv["end_sec"])):
+                _, seg = _slice_mono(mono, sr, w0, w1, min_dur=1.4)
+                sf = _extract_kaldi_fbank(seg, sr=sr) if len(seg) > 0 else None
+                if sf is not None:
+                    song_win_fbanks.append(sf)
+                    song_win_owners.append(iv_idx)
+
     return {
         "whole_fbanks": whole_fbanks,
         "whole_meta": whole_meta,
         "skip_meta": skip_meta,
         "win_fbanks": win_fbanks,
         "win_owners": win_owners,
+        "song_win_fbanks": song_win_fbanks,
+        "song_win_owners": song_win_owners,
     }
 
 
@@ -1151,6 +1355,7 @@ def score_video_part(
         mono=mono,
         sr=sr,
         elapsed_dl=elapsed_dl,
+        raw_extra_meta=vid.get("extra_meta"),
         progress_cb=progress_cb,
     )
 
@@ -1290,7 +1495,13 @@ def run_voiceprint_scoring(
                             save_copy.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(wav_path, save_copy)
 
-                    pack = _prepare_part_fbanks(mono, sr, sub_rows) if engine_kind == "onnx_gpu" else None
+                    t_extra_meta = t.get("extra_meta")
+                    t_song_intervals = _parse_song_intervals_from_meta(t_extra_meta)
+                    pack = (
+                        _prepare_part_fbanks(mono, sr, sub_rows, song_intervals=t_song_intervals)
+                        if engine_kind == "onnx_gpu"
+                        else None
+                    )
                     payload: Dict[str, Any] = {
                         "kind": "ready",
                         "idx": idx,
@@ -1303,6 +1514,7 @@ def run_voiceprint_scoring(
                         "mono": None if engine_kind == "onnx_gpu" else mono,
                         "sr": sr,
                         "elapsed_dl": time.perf_counter() - t0,
+                        "extra_meta": t_extra_meta,
                     }
                     while not stop_event.is_set():
                         try:
@@ -1379,6 +1591,7 @@ def run_voiceprint_scoring(
                 mono=msg["mono"],
                 sr=msg["sr"],
                 elapsed_dl=msg["elapsed_dl"],
+                raw_extra_meta=msg.get("extra_meta"),
                 progress_cb=lambda line, i=msg["idx"]: progress_cb(f"[{i}/{len(targets)}] {line}") if progress_cb else None,
             )
             summary.parts_scored += 1

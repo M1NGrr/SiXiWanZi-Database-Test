@@ -1,7 +1,7 @@
 # 本地增量、转录与纠错运维速查表（OPS Cheatsheet）
 
 > **维护约定（自动同步更新）**：凡在本仓库新增、修改或删除任何本地运维脚本、增量同步逻辑、转录/声纹/纠错脚本、CLI 子命令或定时任务参数时，**必须同步更新本文件**，确保文档与当前主线代码保持一致。  
-> **最后核对基线**：`main` @ `2026-12-09`（已启用云主机自动差量热同步、单视频补录隔离门禁与 AST 纯音乐/歌曲过滤）  
+> **最后核对基线**：`main` @ `2026-12-10`（已启用云主机自动差量热同步、单视频补录隔离门禁、AST 歌曲区间持久化与 CAM++ 歌曲声纹回填及 L1/L2/L2.5 歌单挖掘工具链）  
 > **运行环境前提**：
 > - 所有命令默认在项目根目录 `C:\Users\M1NG\.t3\projects\project` 的 **Windows PowerShell 5.1** 中执行（命令串联用 `;`，**不使用 `&&` / `||`**）。
 > - **双虚拟环境严格隔离**：
@@ -22,8 +22,8 @@
 | **转录流水线** | `scripts/run_qwen3_correction.ps1` | 主库手动一键转录与收口流水线（Qwen3-ASR → 5-Prototype 声纹 → v1.3 纠错 → FTS5 优化） | 自动切换双环境 | 是 | 是 |
 | **转录引擎** | `scripts/qwen3_backfill.py` + `sixiwanzi_corpus/qwen_segmenter.py` + `sixiwanzi_corpus/song_filter.py` | Qwen3-ASR-1.7B + 向量化 VAD + AST 纯音乐/歌曲段预过滤 + ForcedAligner-0.6B GPU 转录引擎 | `.venv-qwen-asr` | 是 | 是 |
 | **歌曲清洗** | `scripts/clean_corpus_songs.py` | 存量语料库 AST 纯音乐幻觉与歌曲歌词批量物理清洗（支持断点续跑、`PAUSE_SONG` 优雅暂停与 `content_locked=1` 保护） | `.venv-qwen-asr` | 是 | 是 |
-| **歌曲挖掘** | `scripts/extract_song_candidates.py` | 基于现役库字幕空洞 + `song_clean.log` 交叉过滤，只读挖掘潜在歌曲时间段、前后报幕上下文与 B 站空降链接（导出 CSV/JSON） | `.venv` | 否（纯只读） | 否 |
-| **歌曲定名 L1/L2** | `scripts/enrich_songs_l1_comments.py` / `scripts/l2_song_batcher.py` | 漏斗 L1（抓 B 站评论区课代表时间轴并缓存对齐）与 L2（紧凑管道分片打包、校验与 L1+L2 合并回写原 CSV/JSON） | `.venv` | 否（纯只读） | 否 |
+| **歌曲挖掘** | `scripts/extract_song_candidates.py` | 双轨只读歌曲区间挖掘（新增量优先直读 `videos.extra_meta.song_intervals`，存量自动回退字幕空洞 + `song_clean.log`），导出前后报幕与空降链接 | `.venv` | 否（纯只读） | 否 |
+| **歌曲定名 L1/L2/L2.5** | `scripts/enrich_songs_l1_comments.py` / `scripts/l2_song_batcher.py` / `scripts/l25_zbackup_lyrics.py` | 漏斗 L1（B 站评论时间轴）、L2（紧凑分片子 Agent 报幕推理）与 L2.5（Z 盘清洗前冷备原始歌词 + 声纹真唱/播歌区分）及回写原表格 | `.venv` | 否（纯只读） | 否 |
 | **声纹打分** | `sixiwanzi_corpus/voiceprint.py`（`run.py score-voiceprints` / `enroll-voiceprint`） | 5-Prototype CAM++ GPU 声纹打分与成员声纹模板提取（读写 `config/voiceprints.json`） | `.venv` | 是 | 是（优先 CUDA） |
 | **声纹校准** | `scripts/calibrate_voiceprint.py` / `scripts/upgrade_voiceprints.py` | 基于人工锁定样本校准成员阈值 / 跨年代 5 原型模板重建与留出集验证 | `.venv` | 只读库（`--apply` 写 JSON） | `upgrade` 用 GPU/CPU |
 | **纠错规则** | `config/correction_rules.json` + `sixiwanzi_corpus/normalizer.py`（`run.py normalize-corpus`） | v1.3 三层专有名词纠错引擎（FTS5 探针秒级扫描全库、跳过人工锁定行 `content_locked=1`） | `.venv` | 是（`--dry-run` 只读） | 否 |
@@ -229,7 +229,7 @@ Remove-Item -Force -ErrorAction SilentlyContinue data\tmp_asr\PAUSE_QWEN3
   - 声纹模板配置：`config/voiceprints.json`（4 位成员 × 5 原型 + 独立阈值）
   - 阈值校准脚本：`scripts/calibrate_voiceprint.py`（只读库中人工锁定样本 `speaker_locked=1`，网格搜索最优 F1 阈值）
   - 多原型升级脚本：`scripts/upgrade_voiceprints.py`（跨年代 5 原型重建 + 零泄露留出集验证）
-- **作用与内容**：使用阿里 3D-Speaker CAM++ ONNX 模型（CUDA GPU 优先）区分主播原声（`host`）、混合插嘴（`mixed`）与外部音轨（`external`）；已实测单机 B 站带宽与 GIL 瓶颈下推荐默认 `--prefetch 3 --batch-size 64`，无需盲目调高。
+- **作用与内容**：使用阿里 3D-Speaker CAM++ ONNX 模型（CUDA GPU 优先）区分主播原声（`host`）、混合插嘴（`mixed`）与外部音轨（`external`）；已实测单机 B 站带宽与 GIL 瓶颈下推荐默认 `--prefetch 3 --batch-size 64`，无需盲目调高。当分 P 的 `videos.extra_meta.song_intervals` 含 `kind="song"` 区间时，复用已在内存的音频与 GPU 模型顺手抽样（每段最多 10 个 4s 窗，`<0.1s`）回填 `sv_windows` / `sv_host_ratio` / `sv_avg_sim` / `sv_max_sim` / `sv_singers`，零额外下载即区分“主播真唱（含合唱歌手）”与“播歌/看片/水友唱”。
 - **优雅暂停特性**：创建 `data\tmp_asr\PAUSE_SV` 后，当前分 P 原子落库即退出并**自动删除 `PAUSE_SV`**（启动时也会自动清理残留 `PAUSE_SV`），下次重跑自动跳过 `voiceprint_status='done'`。
 
 ```powershell
@@ -294,14 +294,16 @@ Stop-Process -Id <PID> -Force
 .\.venv\Scripts\python.exe run.py optimize-db
 ```
 
-### 5.6 潜在歌曲区间只读挖掘（`scripts/extract_song_candidates.py`）
+### 5.6 潜在歌曲区间双轨只读挖掘与 L1/L2/L2.5 补定名
 
-- **项目位置**：`scripts/extract_song_candidates.py`（使用 **`.venv`**）
-- **作用与内容**：以 SQLite 只读模式（`mode=ro`）扫描全库字幕空洞，交叉 `data\tmp_asr\song_clean.log` 自动剔除 AST 检出为 0 段的分 P，为每条候选区间提取前后报幕字幕、启发式歌名线索（如 `《...》` / 报幕句式）、置信度分级（`high / medium / low`）与提前 5 秒落地的 B 站空降直链，输出 UTF-8 BOM CSV（Excel 可直接打开）与结构化 JSON。
-- **中止说明**：纯只读扫描（全库约 5 秒，歌回专场约 0.4 秒），可与后台写入安全并发，随时可 `Ctrl+C`，零副作用。
+- **项目位置**：`scripts/extract_song_candidates.py`（双轨提取）、`scripts/enrich_songs_l1_comments.py`（L1 评论时间轴）、`scripts/l2_song_batcher.py`（L2 报幕分片与合并）、`scripts/l25_zbackup_lyrics.py`（L2.5 Z 盘冷备原始歌词与声纹真唱/播歌区分），均运行于 **`.venv`**。
+- **双轨读取契约**：
+  - 凡 `videos.extra_meta` 含 `"song_intervals"` 键的新增量分 P：直接读取 AST 精确区间（`"song_intervals": []` 零误报跳过，默认仅保留 `kind="song"`，加 `--include-instrumental` 可含纯音乐，空降自动提前 `8s` 补齐 AST 内缩）；
+  - 不含 `"song_intervals"` 键的历史存量分 P：自动回退字幕空洞 + `data\tmp_asr\song_clean.log` 交叉过滤，未定名项可借 Z 盘清洗前冷备 `Z:\PC\项目\四禧丸子语料库\backup_pre_song_filter_20261209\sixiwanzi_subtitles.db` 只读抽取原始被删歌词与声纹占比。
+- **中止说明**：全部为纯只读 SQLite 访问，可与后台写入安全并发，随时可 `Ctrl+C`，零副作用。
 
 ```powershell
-# 【全库潜在歌曲挖掘】（默认输出 data\tmp_asr\song_candidates.json 与 .csv）
+# 【全库潜在歌曲双轨挖掘】（默认输出 data\tmp_asr\song_candidates.json 与 .csv）
 $env:PYTHONIOENCODING = "utf-8"
 .\.venv\Scripts\python.exe scripts\extract_song_candidates.py
 
@@ -317,10 +319,15 @@ $env:PYTHONIOENCODING = "utf-8"
 # 仅基于本地缓存重跑对齐（零网络请求）：
 .\.venv\Scripts\python.exe scripts\enrich_songs_l1_comments.py --no-fetch
 
-# 【漏斗 L2：紧凑分片打包 / 进度校验 / L1+L2 融合回写原表格】
+# 【漏斗 L2：报幕紧凑分片打包 / 进度校验 / L1+L2 融合回写原表格】
 .\.venv\Scripts\python.exe scripts\l2_song_batcher.py prepare --chunk-size 180
 .\.venv\Scripts\python.exe scripts\l2_song_batcher.py status
 .\.venv\Scripts\python.exe scripts\l2_song_batcher.py merge
+
+# 【漏斗 L2.5（存量补全）：从 Z 盘清洗前冷备只读提取未定名歌词与声纹占比 → 分片 → 合并回写】
+.\.venv\Scripts\python.exe scripts\l25_zbackup_lyrics.py prepare --chunk-size 185
+.\.venv\Scripts\python.exe scripts\l25_zbackup_lyrics.py status
+.\.venv\Scripts\python.exe scripts\l25_zbackup_lyrics.py merge
 ```
 
 ---
@@ -474,6 +481,8 @@ nvidia-smi
 | **单独强制重录某个 BV 的某一 P** | `.venv-qwen-asr` 跑 `scripts\qwen3_backfill.py --bvid <BV> --page <P> --force`（先设 `PYTORCH_CUDA_ALLOC_CONF`） |
 | **只补跑未打分分 P 的 GPU 声纹** | `.\.venv\Scripts\python.exe run.py score-voiceprints --limit 0`（优雅暂停：创建 `data\tmp_asr\PAUSE_SV`） |
 | **跑存量纯音乐与歌曲歌词物理清洗** | `.venv-qwen-asr` 跑 `scripts\clean_corpus_songs.py --limit 0 --log-file data\tmp_asr\song_clean.log`（优雅暂停：创建 `data\tmp_asr\PAUSE_SONG`） |
+| **双轨只读挖掘潜在歌曲区间与报幕上下文** | `.\.venv\Scripts\python.exe scripts\extract_song_candidates.py`（加 `--song-session-only` 仅扫歌回；自动优先读 `extra_meta.song_intervals`） |
+| **跑 L1 评论时间轴 / L2 分片 / L2.5 Z 盘冷备歌词补定名** | `scripts\enrich_songs_l1_comments.py` → `scripts\l2_song_batcher.py {prepare,status,merge}` → `scripts\l25_zbackup_lyrics.py {prepare,status,merge}` |
 | **跑一次 AI 错词巡检 / 根据我的改字更新错词表** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --ai-audit`（生成 `data\tmp_asr\ai_rule_audit.json` 后由 AI 分级评估 Tier 1/2/3 与 ASR 热词并提议更新） |
 | **扫描全库内置探针挖掘同音错词** | `.\.venv\Scripts\python.exe scripts\mine_correction_rules.py --min-hits 15` |
 | **预览并执行全库专有名词纠错** | 先 `run.py normalize-corpus --dry-run`，再 `run.py normalize-corpus` + `run.py optimize-db` |

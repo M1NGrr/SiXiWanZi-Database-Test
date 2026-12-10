@@ -551,8 +551,9 @@ class CorpusDB:
         *,
         status: str = "done",
         overwrite_locked: bool = False,
+        extra_meta_json: Optional[str] = None,
     ) -> int:
-        """批量写回某个分 P 的声纹标签、匹配成员名与相似度，默认跳过已人工锁定的条目."""
+        """批量写回某个分 P 的声纹标签、匹配成员名与相似度，默认跳过已人工锁定的条目；可选同步更新 extra_meta."""
         with self.session() as conn:
             affected = 0
             if scores:
@@ -570,15 +571,27 @@ class CorpusDB:
                 )
                 cur = conn.executemany(sql, params)
                 affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(params)
-            conn.execute(
-                """
-                UPDATE videos
-                   SET voiceprint_status = ?,
-                       updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                 WHERE bvid = ? AND page = ?
-                """,
-                (status, bvid, int(page)),
-            )
+            if extra_meta_json is not None:
+                conn.execute(
+                    """
+                    UPDATE videos
+                       SET voiceprint_status = ?,
+                           extra_meta = ?,
+                           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE bvid = ? AND page = ?
+                    """,
+                    (status, extra_meta_json, bvid, int(page)),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE videos
+                       SET voiceprint_status = ?,
+                           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE bvid = ? AND page = ?
+                    """,
+                    (status, bvid, int(page)),
+                )
             return affected
 
     def apply_part_song_filter(
